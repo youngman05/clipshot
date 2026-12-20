@@ -9,10 +9,19 @@ public final class Prefs {
     private static final String KEY_LAN_ADDR = "lan_addr";
     private static final String KEY_LAST_HASH = "last_hash";
     private static final String KEY_LAST_INFO = "last_info";
+    private static final String KEY_LAST_DIMS = "last_dims";
+    private static final String KEY_LAST_SIZE = "last_size";
+    private static final String KEY_LAST_TIME = "last_time";
     private static final String KEY_VIBRATE = "vibrate";
     private static final String KEY_GALLERY_URI = "gallery_uri";
     private static final String KEY_FLOATING = "floating_enabled";
     private static final String KEY_SERVICE_RUNNING = "service_running";
+    private static final String KEY_CONN_STATE = "conn_state";
+    private static final String KEY_CONN_MSG = "conn_msg";
+
+    public static final String STATE_STOPPED = "stopped";
+    public static final String STATE_CONNECTING = "connecting";
+    public static final String STATE_CONNECTED = "connected";
 
     public static final String DEFAULT_SERVER = "127.0.0.1:18765";
 
@@ -27,7 +36,16 @@ public final class Prefs {
     }
 
     public static void setServer(Context ctx, String addr) {
-        sp(ctx).edit().putString(KEY_SERVER, normalizeAddr(addr)).apply();
+        String norm = normalizeAddr(addr);
+        SharedPreferences.Editor ed = sp(ctx).edit().putString(KEY_SERVER, norm);
+        if (!norm.startsWith("127.")) {
+            ed.putString(KEY_LAN_ADDR, norm);
+        }
+        ed.apply();
+    }
+
+    public static String getSavedLanAddr(Context ctx) {
+        return sp(ctx).getString(KEY_LAN_ADDR, "");
     }
 
     public static String normalizeAddr(String raw) {
@@ -52,11 +70,28 @@ public final class Prefs {
     }
 
     public static String getLastInfo(Context ctx) {
-        return sp(ctx).getString(KEY_LAST_INFO, "尚未接收过图片");
+        return sp(ctx).getString(KEY_LAST_INFO, "等待电脑端截图推送");
     }
 
-    public static void setLastInfo(Context ctx, String info) {
-        sp(ctx).edit().putString(KEY_LAST_INFO, info == null ? "" : info).apply();
+    public static void setLastMeta(Context ctx, String info, String dims, String size, String time) {
+        sp(ctx).edit()
+                .putString(KEY_LAST_INFO, info == null ? "" : info)
+                .putString(KEY_LAST_DIMS, dims == null ? "" : dims)
+                .putString(KEY_LAST_SIZE, size == null ? "" : size)
+                .putString(KEY_LAST_TIME, time == null ? "" : time)
+                .apply();
+    }
+
+    public static String getLastDims(Context ctx) {
+        return sp(ctx).getString(KEY_LAST_DIMS, "");
+    }
+
+    public static String getLastSize(Context ctx) {
+        return sp(ctx).getString(KEY_LAST_SIZE, "");
+    }
+
+    public static String getLastTime(Context ctx) {
+        return sp(ctx).getString(KEY_LAST_TIME, "");
     }
 
     public static boolean isVibrate(Context ctx) {
@@ -89,5 +124,20 @@ public final class Prefs {
 
     public static void setServiceRunning(Context ctx, boolean v) {
         sp(ctx).edit().putBoolean(KEY_SERVICE_RUNNING, v).apply();
+    }
+
+    public static String getConnState(Context ctx) {
+        return sp(ctx).getString(KEY_CONN_STATE, STATE_STOPPED);
+    }
+
+    public static String getConnMsg(Context ctx) {
+        return sp(ctx).getString(KEY_CONN_MSG, "后台服务未启动");
+    }
+
+    public static void setConnStatus(Context ctx, String state, String msg) {
+        sp(ctx).edit()
+                .putString(KEY_CONN_STATE, state == null ? STATE_STOPPED : state)
+                .putString(KEY_CONN_MSG, msg == null ? "" : msg)
+                .apply();
     }
 }

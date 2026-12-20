@@ -116,22 +116,22 @@ public final class ClipFetcher {
             }
 
             String ts = new SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(new Date());
-            String info = (width > 0 && height > 0)
-                    ? (width + "x" + height + " | " + (data.length / 1024) + " KB | " + ts)
-                    : ((data.length / 1024) + " KB | " + ts);
+            String dims = (width > 0 && height > 0) ? (width + " × " + height) : "PNG";
+            String sizeStr = (data.length / 1024) + " KB";
+            String info = dims + "  ·  " + sizeStr + "  ·  " + ts;
 
             Prefs.setLastHash(ctx, hash);
-            Prefs.setLastInfo(ctx, info);
+            Prefs.setLastMeta(ctx, info, dims, sizeStr, ts);
 
             final Uri finalUri = clipUri;
-            final String msg = "已写入剪贴板: " + info;
+            final String msg = "已写入剪贴板 · " + dims;
             MAIN.post(() -> {
                 copyUriToClipboard(ctx, finalUri);
                 if (vibrateOnSuccess && Prefs.isVibrate(ctx)) {
                     vibrateShort(ctx);
                 }
                 if (showToast) {
-                    Toast.makeText(ctx, "ClipShot 已复制图片", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(ctx, "已复制图片到剪贴板", Toast.LENGTH_SHORT).show();
                 }
                 broadcast(ctx, msg, info);
             });

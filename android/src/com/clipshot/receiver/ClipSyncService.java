@@ -20,6 +20,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import org.json.JSONObject;
@@ -38,10 +39,11 @@ public class ClipSyncService extends Service {
     private volatile boolean running = false;
     private volatile WsClient activeClient;
     private Thread workerThread;
-    private String lastStatus = "等待连接...";
 
     private WindowManager windowManager;
-    private TextView floatingView;
+    private LinearLayout floatingView;
+    private View floatingDot;
+    private TextView floatingLabel;
     private WindowManager.LayoutParams floatParams;
 
     @Override
@@ -77,18 +79,18 @@ public class ClipSyncService extends Service {
             return START_STICKY;
         }
 
-        // ACTION_START or restart
         startForegroundAndLoop();
         return START_STICKY;
     }
 
     private void startForegroundAndLoop() {
-        ensureForeground("正在连接 " + Prefs.getServer(this));
+        String target = Prefs.getServer(this);
         Prefs.setServiceRunning(this, true);
+        Prefs.setConnStatus(this, Prefs.STATE_CONNECTING, "正在连接 " + target);
+        ensureForeground("正在连接 " + target);
         refreshFloatingOverlay();
 
         if (running) {
-            // Restart socket so server address changes apply immediately
             WsClient old = activeClient;
             if (old != null) old.close();
             return;
@@ -99,17 +101,17 @@ public class ClipSyncService extends Service {
     }
 
     private void ensureForeground(String text) {
-        lastStatus = text;
         startForeground(NOTIF_ID, buildNotification(text));
     }
 
-    private void updateNotification(String text) {
-        lastStatus = text;
+    private void updateStatus(String state, String text) {
+        Prefs.setConnStatus(this, state, text);
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
             nm.notify(NOTIF_ID, buildNotification(text));
         }
         ClipFetcher.broadcast(this, text, Prefs.getLastInfo(this));
+        updateFloatingDotColor(state);
     }
 
     private void triggerManualPull() {
@@ -120,7 +122,8 @@ public class ClipSyncService extends Service {
                     true,
                     true
             );
-            updateNotification(res.message);
+            updateStatus(Prefs.getConnState(ClipSyncService.this), res.message);
+            flashFloatingText(res.ok ? "已复制" : "失败");
         }, "ClipShot-Pull").start();
     }
 
@@ -142,7 +145,7 @@ public class ClipSyncService extends Service {
             WsClient client = new WsClient(host, port, "/ws", new WsClient.Listener() {
                 @Override
                 public void onOpen() {
-                    updateNotification("已连接电脑 (" + currentAddr + ")，等待截图");
+                    updateStatus(Prefs.STATE_CONNECTED, "已连接 " + currentAddr);
                 }
 
                 @Override
@@ -161,11 +164,9 @@ public class ClipSyncService extends Service {
                                     true,
                                     false
                             );
+                            updateStatus(Prefs.STATE_CONNECTED, res.message);
                             if (res.ok) {
-                                updateNotification(res.message);
                                 flashFloatingText("已复制");
-                            } else {
-                                updateNotification(res.message);
                             }
                         }
                     } catch (Exception ignored) {
@@ -175,7 +176,7 @@ public class ClipSyncService extends Service {
                 @Override
                 public void onClose(String reason) {
                     if (running) {
-                        updateNotification("未连接 (" + reason + ")，正在重连...");
+                        updateStatus(Prefs.STATE_CONNECTING, "重连中 · " + reason);
                     }
                 }
             });
@@ -195,6 +196,7 @@ public class ClipSyncService extends Service {
     private void stopEverything() {
         running = false;
         Prefs.setServiceRunning(this, false);
+        Prefs.setConnStatus(this, Prefs.STATE_STOPPED, "后台服务已停止");
         WsClient c = activeClient;
         if (c != null) c.close();
         if (workerThread != null) workerThread.interrupt();
@@ -208,22 +210,39 @@ public class ClipSyncService extends Service {
                 removeFloatingOverlay();
                 return;
             }
-            if (floatingView != null) return;
+            if (floatingView != null) {
+                updateFloatingDotColor(Prefs.getConnState(this));
+                return;
+            }
             try {
-                TextView btn = new TextView(this);
-                btn.setText("拉图");
-                btn.setTextColor(Color.WHITE);
-                btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-                btn.setGravity(Gravity.CENTER);
-                int padH = dp(12);
-                int padV = dp(8);
-                btn.setPadding(padH, padV, padH, padV);
+                LinearLayout pill = new LinearLayout(this);
+                pill.setOrientation(LinearLayout.HORIZONTAL);
+                pill.setGravity(Gravity.CENTER_VERTICAL);
+                pill.setPadding(dp(12), dp(8), dp(14), dp(8));
+                pill.setElevation(dp(6));
 
                 GradientDrawable bg = new GradientDrawable();
-                bg.setColor(0xDD2563EB);
-                bg.setCornerRadius(dp(20));
-                bg.setStroke(dp(1), 0x88FFFFFF);
-                btn.setBackground(bg);
+                bg.setColor(0xF0FFFFFF);
+                bg.setCornerRadius(dp(24));
+                bg.setStroke(dp(1), 0xFFE2E8F0);
+                pill.setBackground(bg);
+
+                View dot = new View(this);
+                LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
+                dotLp.setMargins(0, 0, dp(7), 0);
+                pill.addView(dot, dotLp);
+
+                TextView label = new TextView(this);
+                label.setText("拉图");
+                label.setTextColor(Color.parseColor("#0F172A"));
+                label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                label.getPaint().setFakeBoldText(true);
+                pill.addView(label);
+
+                floatingView = pill;
+                floatingDot = dot;
+                floatingLabel = label;
+                updateFloatingDotColor(Prefs.getConnState(this));
 
                 int overlayType = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
                         ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -238,10 +257,10 @@ public class ClipSyncService extends Service {
                         PixelFormat.TRANSLUCENT
                 );
                 floatParams.gravity = Gravity.TOP | Gravity.END;
-                floatParams.x = dp(16);
+                floatParams.x = dp(18);
                 floatParams.y = dp(180);
 
-                btn.setOnTouchListener(new View.OnTouchListener() {
+                pill.setOnTouchListener(new View.OnTouchListener() {
                     private int initialX, initialY;
                     private float touchX, touchY;
                     private boolean moved;
@@ -255,6 +274,7 @@ public class ClipSyncService extends Service {
                                 touchX = event.getRawX();
                                 touchY = event.getRawY();
                                 moved = false;
+                                pill.setAlpha(0.85f);
                                 return true;
                             case MotionEvent.ACTION_MOVE:
                                 float dx = touchX - event.getRawX();
@@ -269,7 +289,9 @@ public class ClipSyncService extends Service {
                                 }
                                 return true;
                             case MotionEvent.ACTION_UP:
-                                if (!moved) {
+                            case MotionEvent.ACTION_CANCEL:
+                                pill.setAlpha(1.0f);
+                                if (!moved && event.getAction() == MotionEvent.ACTION_UP) {
                                     triggerManualPull();
                                     flashFloatingText("拉取中");
                                 }
@@ -279,7 +301,6 @@ public class ClipSyncService extends Service {
                     }
                 });
 
-                floatingView = btn;
                 windowManager.addView(floatingView, floatParams);
             } catch (Exception ignored) {
                 floatingView = null;
@@ -287,15 +308,28 @@ public class ClipSyncService extends Service {
         });
     }
 
+    private void updateFloatingDotColor(String state) {
+        mainHandler.post(() -> {
+            if (floatingDot == null) return;
+            int color = Color.parseColor("#94A3B8");
+            if (Prefs.STATE_CONNECTED.equals(state)) color = Color.parseColor("#10B981");
+            else if (Prefs.STATE_CONNECTING.equals(state)) color = Color.parseColor("#F59E0B");
+            GradientDrawable d = new GradientDrawable();
+            d.setShape(GradientDrawable.OVAL);
+            d.setColor(color);
+            floatingDot.setBackground(d);
+        });
+    }
+
     private void flashFloatingText(String msg) {
         mainHandler.post(() -> {
-            if (floatingView == null) return;
-            floatingView.setText(msg);
+            if (floatingLabel == null) return;
+            floatingLabel.setText(msg);
             mainHandler.postDelayed(() -> {
-                if (floatingView != null) {
-                    floatingView.setText("拉图");
+                if (floatingLabel != null) {
+                    floatingLabel.setText("拉图");
                 }
-            }, 1500);
+            }, 1400);
         });
     }
 
@@ -307,6 +341,8 @@ public class ClipSyncService extends Service {
                 } catch (Exception ignored) {
                 }
                 floatingView = null;
+                floatingDot = null;
+                floatingLabel = null;
             }
         });
     }
@@ -331,7 +367,8 @@ public class ClipSyncService extends Service {
         PendingIntent stopPi = PendingIntent.getService(this, 2, stopIntent, piFlags);
 
         return new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_clip)
+                .setSmallIcon(R.drawable.ic_notif)
+                .setColor(Color.parseColor("#2563EB"))
                 .setContentTitle("ClipShot 截图同步")
                 .setContentText(text)
                 .setContentIntent(openPi)
