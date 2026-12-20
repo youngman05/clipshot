@@ -156,7 +156,10 @@ public class MainActivity extends Activity {
 
         LinearLayout rightCol = new LinearLayout(this);
         rightCol.setOrientation(LinearLayout.VERTICAL);
-        rightCol.addView(buildPreviewCard(isWide), lpMatchWrap(0, 0, 0, 0));
+        rightCol.addView(buildPreviewCard(isWide), lpMatchWrap(0, 0, 0, isWide ? 16 : 0));
+        if (isWide) {
+            rightCol.addView(buildQuickGuideCard(), lpMatchWrap(0, 0, 0, 0));
+        }
 
         if (isWide) {
             LinearLayout columns = new LinearLayout(this);
@@ -178,13 +181,15 @@ public class MainActivity extends Activity {
             container.addView(rightCol, lpMatchWrap(0, 0, 0, 0));
         }
 
-        // Subtle footer hint
-        TextView footer = new TextView(this);
-        footer.setText("电脑按 Win + Shift + S 截图后，切回享做笔记长按画布点击「粘贴」即可插入");
-        footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        footer.setTextColor(TEXT_MUTED);
-        footer.setGravity(Gravity.CENTER);
-        container.addView(footer, lpMatchWrap(0, 20, 0, 0));
+        // Subtle footer hint (shown on narrow screens since wide screens have the guide card)
+        if (!isWide) {
+            TextView footer = new TextView(this);
+            footer.setText("电脑按 Win + Shift + S 截图后，切回享做笔记长按画布点击「粘贴」即可插入");
+            footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            footer.setTextColor(TEXT_MUTED);
+            footer.setGravity(Gravity.CENTER);
+            container.addView(footer, lpMatchWrap(0, 20, 0, 0));
+        }
 
         setContentView(scroll);
     }
@@ -318,6 +323,8 @@ public class MainActivity extends Activity {
         btnRow.addView(mainToggleBtn, lpWeight(0, 0, 8, 0));
 
         Button stopBtn = makeSoftActionButton("停止", DANGER, DANGER_SOFT, Color.parseColor("#FECACA"));
+        stopBtn.setMinWidth(dp(84));
+        stopBtn.setMinimumWidth(dp(84));
         stopBtn.setOnClickListener(v -> {
             Intent i = new Intent(this, ClipSyncService.class);
             i.setAction(ClipSyncService.ACTION_STOP);
@@ -658,6 +665,64 @@ public class MainActivity extends Activity {
         return tv;
     }
 
+    private View buildQuickGuideCard() {
+        LinearLayout card = makeCard();
+        card.addView(makeSectionTitle("使用流程"));
+
+        LinearLayout steps = new LinearLayout(this);
+        steps.setOrientation(LinearLayout.HORIZONTAL);
+        steps.addView(makeStepItem("1", "电脑截图", "按 Win + Shift + S"), lpWeight(0, 0, 10, 0));
+        steps.addView(makeStepItem("2", "自动接收", "平板轻震写入剪贴板"), lpWeight(0, 0, 10, 0));
+        steps.addView(makeStepItem("3", "笔记粘贴", "享做笔记长按「粘贴」"), lpWeight(0, 0, 0, 0));
+        card.addView(steps, lpMatchWrap(0, 12, 0, 0));
+        return card;
+    }
+
+    private View makeStepItem(String num, String title, String desc) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(12), dp(12), dp(12), dp(12));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(BG_INPUT);
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), BORDER_CARD);
+        box.setBackground(bg);
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView badge = new TextView(this);
+        badge.setText(num);
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setTextColor(ACCENT);
+        badge.setGravity(Gravity.CENTER);
+        GradientDrawable bBg = new GradientDrawable();
+        bBg.setShape(GradientDrawable.OVAL);
+        bBg.setColor(ACCENT_SOFT);
+        badge.setBackground(bBg);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        bLp.setMargins(0, 0, dp(7), 0);
+        head.addView(badge, bLp);
+
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextColor(TEXT_PRIMARY);
+        head.addView(t);
+
+        box.addView(head);
+
+        TextView d = new TextView(this);
+        d.setText(desc);
+        d.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        d.setTextColor(TEXT_MUTED);
+        box.addView(d, lpWrap(0, 5, 0, 0));
+        return box;
+    }
+
     private View makeSwitchRow(String title, String subtitle, Switch sw) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -685,12 +750,32 @@ public class MainActivity extends Activity {
         tLp.setMargins(0, 0, dp(12), 0);
         row.addView(texts, tLp);
 
-        sw.setThumbTintList(new ColorStateList(
-                new int[][]{{android.R.attr.state_checked}, {}},
-                new int[]{Color.WHITE, Color.WHITE}));
-        sw.setTrackTintList(new ColorStateList(
-                new int[][]{{android.R.attr.state_checked}, {}},
-                new int[]{ACCENT, Color.parseColor("#CBD5E1")}));
+        // Crisp high-contrast custom Switch track & thumb (no washed-out system alpha)
+        android.graphics.drawable.StateListDrawable track = new android.graphics.drawable.StateListDrawable();
+        GradientDrawable trackOn = new GradientDrawable();
+        trackOn.setShape(GradientDrawable.RECTANGLE);
+        trackOn.setCornerRadius(dp(999));
+        trackOn.setColor(ACCENT);
+        trackOn.setSize(dp(46), dp(26));
+        track.addState(new int[]{android.R.attr.state_checked}, trackOn);
+
+        GradientDrawable trackOff = new GradientDrawable();
+        trackOff.setShape(GradientDrawable.RECTANGLE);
+        trackOff.setCornerRadius(dp(999));
+        trackOff.setColor(Color.parseColor("#CBD5E1"));
+        trackOff.setSize(dp(46), dp(26));
+        track.addState(new int[]{}, trackOff);
+
+        GradientDrawable thumb = new GradientDrawable();
+        thumb.setShape(GradientDrawable.OVAL);
+        thumb.setColor(Color.WHITE);
+        thumb.setSize(dp(22), dp(22));
+        thumb.setStroke(dp(2), Color.TRANSPARENT);
+
+        sw.setTrackDrawable(track);
+        sw.setThumbDrawable(thumb);
+        sw.setSwitchMinWidth(dp(46));
+        sw.setShowText(false);
         row.addView(sw, lpWrap(0, 0, 0, 0));
 
         row.setOnClickListener(v -> sw.setChecked(!sw.isChecked()));

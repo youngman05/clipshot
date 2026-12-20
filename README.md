@@ -8,7 +8,8 @@
 
 - **零第三方依赖 Android 端**：纯原生 Java + Android SDK 构建，安装包仅几十 KB。
 - **实时 WebSocket 推送**：电脑端监听剪贴板变化后自动转 PNG、去重并推送。
-- **多通道支持**：支持局域网 Wi-Fi、Tailscale、USB 数据线（`adb reverse`）。
+- **多通道支持**：支持局域网 Wi-Fi（**UDP 一键自动发现**）、Tailscale、USB 数据线（`adb reverse`）。
+- **平板原生响应式 UI**：宽屏自动双栏布局、实时连接状态灯、自定义开关与圆角截图预览卡片。
 - **笔记软件友好**：
   - 支持私有 `FileProvider` URI 与「相册兼容 URI」双模式（单图覆盖，不刷屏相册）。
   - 可选桌面悬浮球「拉图」，无需切出笔记软件。
