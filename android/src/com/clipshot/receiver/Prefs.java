@@ -5,8 +5,9 @@ import android.content.SharedPreferences;
 
 public final class Prefs {
     private static final String NAME = "clipshot_prefs";
-    private static final String KEY_SERVER = "server_addr";
-    private static final String KEY_LAN_ADDR = "lan_addr";
+    private static final String KEY_BT_ADDRESS = "bt_address";
+    private static final String KEY_BT_NAME = "bt_name";
+    private static final String KEY_BT_CHANNEL = "bt_channel";
     private static final String KEY_LAST_HASH = "last_hash";
     private static final String KEY_LAST_INFO = "last_info";
     private static final String KEY_LAST_DIMS = "last_dims";
@@ -23,7 +24,7 @@ public final class Prefs {
     public static final String STATE_CONNECTING = "connecting";
     public static final String STATE_CONNECTED = "connected";
 
-    public static final String DEFAULT_SERVER = "127.0.0.1:18765";
+    public static final int DEFAULT_BT_CHANNEL = 12;
 
     private Prefs() {}
 
@@ -31,34 +32,29 @@ public final class Prefs {
         return ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE);
     }
 
-    public static String getServer(Context ctx) {
-        return sp(ctx).getString(KEY_SERVER, DEFAULT_SERVER).trim();
+    public static String getBtAddress(Context ctx) {
+        return sp(ctx).getString(KEY_BT_ADDRESS, "").trim();
     }
 
-    public static void setServer(Context ctx, String addr) {
-        String norm = normalizeAddr(addr);
-        SharedPreferences.Editor ed = sp(ctx).edit().putString(KEY_SERVER, norm);
-        if (!norm.startsWith("127.")) {
-            ed.putString(KEY_LAN_ADDR, norm);
-        }
-        ed.apply();
+    public static String getBtName(Context ctx) {
+        return sp(ctx).getString(KEY_BT_NAME, "").trim();
     }
 
-    public static String getSavedLanAddr(Context ctx) {
-        return sp(ctx).getString(KEY_LAN_ADDR, "");
+    public static void setBtDevice(Context ctx, String address, String name) {
+        sp(ctx).edit()
+                .putString(KEY_BT_ADDRESS, address == null ? "" : address.trim().toUpperCase())
+                .putString(KEY_BT_NAME, name == null ? "" : name.trim())
+                .apply();
     }
 
-    public static String normalizeAddr(String raw) {
-        if (raw == null) return DEFAULT_SERVER;
-        String s = raw.trim();
-        if (s.startsWith("http://")) s = s.substring(7);
-        if (s.startsWith("https://")) s = s.substring(8);
-        if (s.startsWith("ws://")) s = s.substring(5);
-        if (s.startsWith("wss://")) s = s.substring(6);
-        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
-        if (s.isEmpty()) return DEFAULT_SERVER;
-        if (!s.contains(":")) s = s + ":18765";
-        return s;
+    public static int getBtChannel(Context ctx) {
+        int ch = sp(ctx).getInt(KEY_BT_CHANNEL, DEFAULT_BT_CHANNEL);
+        return (ch >= 1 && ch <= 30) ? ch : DEFAULT_BT_CHANNEL;
+    }
+
+    public static void setBtChannel(Context ctx, int channel) {
+        int clamped = (channel >= 1 && channel <= 30) ? channel : DEFAULT_BT_CHANNEL;
+        sp(ctx).edit().putInt(KEY_BT_CHANNEL, clamped).apply();
     }
 
     public static String getLastHash(Context ctx) {
@@ -131,7 +127,7 @@ public final class Prefs {
     }
 
     public static String getConnMsg(Context ctx) {
-        return sp(ctx).getString(KEY_CONN_MSG, "后台服务未启动");
+        return sp(ctx).getString(KEY_CONN_MSG, "后台蓝牙服务未启动");
     }
 
     public static void setConnStatus(Context ctx, String state, String msg) {

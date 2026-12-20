@@ -2,6 +2,9 @@ package com.clipshot.receiver;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -20,6 +23,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -35,13 +39,18 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
 
 public class MainActivity extends Activity {
+    private static final int REQ_PERMISSIONS = 100;
+
     private static final int BG_PAGE = Color.parseColor("#F2F4F8");
     private static final int BG_CARD = Color.WHITE;
     private static final int BORDER_CARD = Color.parseColor("#E5E9F2");
     private static final int BG_INPUT = Color.parseColor("#F8FAFC");
-    private static final int BORDER_INPUT = Color.parseColor("#CBD5E1");
     private static final int TEXT_PRIMARY = Color.parseColor("#0F172A");
     private static final int TEXT_SECONDARY = Color.parseColor("#475569");
     private static final int TEXT_MUTED = Color.parseColor("#64748B");
@@ -58,29 +67,31 @@ public class MainActivity extends Activity {
     private static final int DANGER = Color.parseColor("#DC2626");
     private static final int DANGER_SOFT = Color.parseColor("#FEF2F2");
 
-    private EditText serverInput;
     private View statusDot;
     private TextView statusPillText;
     private LinearLayout statusPill;
     private TextView connDetailText;
+    private TextView boundDeviceText;
+    private TextView channelPill;
+    private LinearLayout pairedListContainer;
     private TextView dimsChip;
     private TextView sizeChip;
     private TextView timeChip;
-    private LinearLayout metaChipsRow;
     private ImageView previewImage;
     private LinearLayout emptyPlaceholder;
     private ToggleView vibrateSwitch;
     private ToggleView gallerySwitch;
     private ToggleView floatingSwitch;
+    private TextView btPermBadge;
     private TextView batteryBadge;
     private TextView overlayBadge;
     private Button mainToggleBtn;
-    private Button discoverChip;
 
     private final BroadcastReceiver updateReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             refreshStatusUi();
+            refreshPairedDevices();
             refreshPreview();
         }
     };
@@ -89,21 +100,23 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildUi();
+        requestNeededPermissions();
 
-        if (Build.VERSION.SDK_INT >= 33) {
-            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 100);
-            }
+        // Auto-start Bluetooth connection service if permission is already granted
+        if (hasBtPermission() && !Prefs.isServiceRunning(this)) {
+            startBtService();
         }
+
         refreshStatusUi();
         refreshPermissionsUi();
+        refreshPairedDevices();
         refreshPreview();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        IntentFilter filter = new IntentFilter(ClipFetcher.ACTION_UPDATED);
+        IntentFilter filter = new IntentFilter(ClipWriter.ACTION_UPDATED);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(updateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
@@ -112,6 +125,7 @@ public class MainActivity extends Activity {
         floatingSwitch.setChecked(Prefs.isFloatingEnabled(this) && Settings.canDrawOverlays(this), false);
         refreshStatusUi();
         refreshPermissionsUi();
+        refreshPairedDevices();
         refreshPreview();
     }
 
@@ -122,6 +136,59 @@ public class MainActivity extends Activity {
             unregisterReceiver(updateReceiver);
         } catch (Exception ignored) {
         }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_PERMISSIONS) return;
+        refreshPermissionsUi();
+        refreshPairedDevices();
+        if (hasBtPermission() && !Prefs.isServiceRunning(this)) {
+            startBtService();
+        }
+    }
+
+    private boolean hasBtPermission() {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestNeededPermissions() {
+        List<String> req = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                req.add(Manifest.permission.BLUETOOTH_CONNECT);
+            }
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
+                req.add(Manifest.permission.BLUETOOTH_SCAN);
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                req.add(Manifest.permission.POST_NOTIFICATIONS);
+            }
+        }
+        if (!req.isEmpty()) {
+            requestPermissions(req.toArray(new String[0]), REQ_PERMISSIONS);
+        }
+    }
+
+    private void startBtService() {
+        Intent i = new Intent(this, ClipSyncService.class);
+        i.setAction(ClipSyncService.ACTION_START);
+        startForegroundService(i);
+        Prefs.setServiceRunning(this, true);
+        refreshStatusUi();
+    }
+
+    private void stopBtService() {
+        Intent i = new Intent(this, ClipSyncService.class);
+        i.setAction(ClipSyncService.ACTION_STOP);
+        startService(i);
+        Prefs.setServiceRunning(this, false);
+        Prefs.setConnStatus(this, Prefs.STATE_STOPPED, "后台蓝牙服务已停止");
+        refreshStatusUi();
     }
 
     private void buildUi() {
@@ -138,19 +205,16 @@ public class MainActivity extends Activity {
         outer.setPadding(padH, padV, padH, dp(28));
         scroll.addView(outer);
 
-        // Constrain max content width nicely on ultra-wide tablets
         LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.VERTICAL);
         outer.addView(container, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // ─── Hero Header ───
         container.addView(buildHeader(), lpMatchWrap(0, 0, 0, 18));
 
-        // ─── Body (2-column on tablet wide, 1-column on narrow) ───
         LinearLayout leftCol = new LinearLayout(this);
         leftCol.setOrientation(LinearLayout.VERTICAL);
-        leftCol.addView(buildConnectionCard(), lpMatchWrap(0, 0, 0, 16));
+        leftCol.addView(buildBluetoothCard(), lpMatchWrap(0, 0, 0, 16));
         leftCol.addView(buildOptionsCard(), lpMatchWrap(0, 0, 0, 0));
 
         LinearLayout rightCol = new LinearLayout(this);
@@ -166,28 +230,18 @@ public class MainActivity extends Activity {
             columns.setGravity(Gravity.TOP);
 
             LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.92f);
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.96f);
             leftLp.setMargins(0, 0, dp(18), 0);
             columns.addView(leftCol, leftLp);
 
             LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.12f);
             columns.addView(rightCol, rightLp);
 
             container.addView(columns, lpMatchWrap(0, 0, 0, 0));
         } else {
             container.addView(leftCol, lpMatchWrap(0, 0, 0, 16));
             container.addView(rightCol, lpMatchWrap(0, 0, 0, 0));
-        }
-
-        // Subtle footer hint (shown on narrow screens since wide screens have the guide card)
-        if (!isWide) {
-            TextView footer = new TextView(this);
-            footer.setText("电脑按 Win + Shift + S 截图后，切回享做笔记长按画布点击「粘贴」即可插入");
-            footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            footer.setTextColor(TEXT_MUTED);
-            footer.setGravity(Gravity.CENTER);
-            container.addView(footer, lpMatchWrap(0, 20, 0, 0));
         }
 
         setContentView(scroll);
@@ -214,20 +268,16 @@ public class MainActivity extends Activity {
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23);
         title.setTextColor(TEXT_PRIMARY);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setLetterSpacing(-0.01f);
         titles.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("电脑截图秒传平板剪贴板");
+        sub.setText("蓝牙自动直连 · 电脑截图秒传平板剪贴板");
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         sub.setTextColor(TEXT_MUTED);
         titles.addView(sub, lpWrap(0, 1, 0, 0));
 
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        header.addView(titles, titleLp);
+        header.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        // Live Status Pill
         statusPill = new LinearLayout(this);
         statusPill.setOrientation(LinearLayout.HORIZONTAL);
         statusPill.setGravity(Gravity.CENTER_VERTICAL);
@@ -248,120 +298,233 @@ public class MainActivity extends Activity {
         return header;
     }
 
-    private View buildConnectionCard() {
+    private View buildBluetoothCard() {
         LinearLayout card = makeCard();
-        card.addView(makeSectionTitle("连接电脑端"));
 
-        TextView hint = new TextView(this);
-        hint.setText("输入电脑端显示的局域网地址，或点「自动发现」一键搜索");
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        hint.setTextColor(TEXT_MUTED);
-        card.addView(hint, lpMatchWrap(0, 4, 0, 12));
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(makeSectionTitle("蓝牙自动连接"),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        // Rounded input field
-        serverInput = new EditText(this);
-        serverInput.setSingleLine(true);
-        serverInput.setText(Prefs.getServer(this));
-        serverInput.setHint("例如 192.168.1.100:18765");
-        serverInput.setTextColor(TEXT_PRIMARY);
-        serverInput.setHintTextColor(Color.parseColor("#94A3B8"));
-        serverInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        serverInput.setTypeface(Typeface.MONOSPACE);
-        serverInput.setPadding(dp(14), dp(12), dp(14), dp(12));
-        GradientDrawable inputBg = new GradientDrawable();
-        inputBg.setColor(BG_INPUT);
-        inputBg.setCornerRadius(dp(12));
-        inputBg.setStroke(dp(1), BORDER_INPUT);
-        serverInput.setBackground(inputBg);
-        card.addView(serverInput, lpMatchWrap(0, 0, 0, 10));
+        channelPill = makeMetaPill("通道 " + Prefs.getBtChannel(this));
+        channelPill.setOnClickListener(v -> showChannelDialog());
+        head.addView(channelPill, lpWrap(0, 0, 0, 0));
+        card.addView(head, lpMatchWrap(0, 0, 0, 6));
 
-        // Preset pills
-        LinearLayout presets = new LinearLayout(this);
-        presets.setOrientation(LinearLayout.HORIZONTAL);
+        boundDeviceText = new TextView(this);
+        boundDeviceText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        boundDeviceText.setTextColor(TEXT_MUTED);
+        card.addView(boundDeviceText, lpMatchWrap(0, 0, 0, 10));
 
-        Button usbChip = makeSoftChip("USB 直连", ACCENT, ACCENT_SOFT, ACCENT_BORDER);
-        usbChip.setOnClickListener(v -> {
-            serverInput.setText("127.0.0.1:18765");
-            Prefs.setServer(this, "127.0.0.1:18765");
-            Toast.makeText(this, "已填入 USB 通道地址", Toast.LENGTH_SHORT).show();
-        });
-        presets.addView(usbChip, lpWeight(0, 0, 6, 0));
+        // Paired Bluetooth device list
+        pairedListContainer = new LinearLayout(this);
+        pairedListContainer.setOrientation(LinearLayout.VERTICAL);
+        card.addView(pairedListContainer, lpMatchWrap(0, 0, 0, 10));
 
-        Button lanChip = makeSoftChip("最近局域网", TEXT_SECONDARY, SLATE_SOFT, BORDER_CARD);
-        lanChip.setOnClickListener(v -> {
-            String saved = Prefs.getSavedLanAddr(this);
-            if (saved.isEmpty()) {
-                Toast.makeText(this, "暂无记录，请点「自动发现」", Toast.LENGTH_SHORT).show();
-            } else {
-                serverInput.setText(saved);
-                Prefs.setServer(this, saved);
+        // Helper chips row
+        LinearLayout helperRow = new LinearLayout(this);
+        helperRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button refreshChip = makeSoftChip("刷新设备", TEXT_SECONDARY, SLATE_SOFT, BORDER_CARD);
+        refreshChip.setOnClickListener(v -> {
+            if (!hasBtPermission()) {
+                requestNeededPermissions();
+                return;
             }
+            refreshPairedDevices();
+            Toast.makeText(this, "已刷新已配对蓝牙设备", Toast.LENGTH_SHORT).show();
         });
-        presets.addView(lanChip, lpWeight(0, 0, 6, 0));
+        helperRow.addView(refreshChip, lpWeight(0, 0, 6, 0));
 
-        discoverChip = makeSoftChip("自动发现", EMERALD, EMERALD_SOFT, EMERALD_BORDER);
-        discoverChip.setOnClickListener(v -> runLanDiscover());
-        presets.addView(discoverChip, lpWeight(0, 0, 0, 0));
+        Button sysBtChip = makeSoftChip("系统蓝牙设置", ACCENT, ACCENT_SOFT, ACCENT_BORDER);
+        sysBtChip.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)));
+        helperRow.addView(sysBtChip, lpWeight(6, 0, 0, 0));
+        card.addView(helperRow, lpMatchWrap(0, 0, 0, 14));
 
-        card.addView(presets, lpMatchWrap(0, 0, 0, 16));
-
-        // Primary action button + Stop button
+        // Main actions
         LinearLayout btnRow = new LinearLayout(this);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        mainToggleBtn = makeFilledButton("启动后台接收", ACCENT, 12);
+        mainToggleBtn = makeFilledButton("自动连接电脑", ACCENT, 12);
         mainToggleBtn.setOnClickListener(v -> {
-            saveServer();
-            Intent i = new Intent(this, ClipSyncService.class);
-            i.setAction(ClipSyncService.ACTION_START);
-            startForegroundService(i);
-            Prefs.setServiceRunning(this, true);
-            Prefs.setConnStatus(this, Prefs.STATE_CONNECTING, "正在连接 " + Prefs.getServer(this));
-            refreshStatusUi();
+            if (!hasBtPermission()) {
+                requestNeededPermissions();
+                return;
+            }
+            startBtService();
         });
         btnRow.addView(mainToggleBtn, lpWeight(0, 0, 8, 0));
 
-        Button stopBtn = makeSoftActionButton("停止", DANGER, DANGER_SOFT, Color.parseColor("#FECACA"));
+        Button stopBtn = makeSoftActionButton("断开", DANGER, DANGER_SOFT, Color.parseColor("#FECACA"));
         stopBtn.setMinWidth(dp(84));
         stopBtn.setMinimumWidth(dp(84));
-        stopBtn.setOnClickListener(v -> {
-            Intent i = new Intent(this, ClipSyncService.class);
-            i.setAction(ClipSyncService.ACTION_STOP);
-            startService(i);
-            Prefs.setServiceRunning(this, false);
-            Prefs.setConnStatus(this, Prefs.STATE_STOPPED, "后台服务已停止");
-            refreshStatusUi();
-        });
+        stopBtn.setOnClickListener(v -> stopBtService());
         btnRow.addView(stopBtn, lpWrap(0, 0, 0, 0));
         card.addView(btnRow, lpMatchWrap(0, 0, 0, 10));
 
-        // Manual pull secondary primary button
-        Button pullBtn = makeSoftActionButton("立即拉取最新图片并复制", EMERALD, EMERALD_SOFT, EMERALD_BORDER);
+        Button pullBtn = makeSoftActionButton("拉取最新截图并复制", EMERALD, EMERALD_SOFT, EMERALD_BORDER);
         pullBtn.setOnClickListener(v -> {
-            saveServer();
-            connDetailText.setText("正在拉取最新图片...");
-            new Thread(() -> {
-                ClipFetcher.FetchResult res = ClipFetcher.fetchAndCopy(
-                        getApplicationContext(),
-                        Prefs.getServer(getApplicationContext()),
-                        true,
-                        true
-                );
-                runOnUiThread(() -> {
-                    connDetailText.setText(res.message);
-                    refreshPreview();
-                });
-            }).start();
+            Intent i = new Intent(this, ClipSyncService.class);
+            i.setAction(ClipSyncService.ACTION_PULL);
+            startForegroundService(i);
         });
         card.addView(pullBtn, lpMatchWrap(0, 0, 0, 10));
 
         connDetailText = new TextView(this);
-        connDetailText.setText("后台服务未启动");
+        connDetailText.setText("后台蓝牙服务未启动");
         connDetailText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         connDetailText.setTextColor(TEXT_MUTED);
         card.addView(connDetailText, lpMatchWrap(2, 0, 0, 0));
 
         return card;
+    }
+
+    @SuppressWarnings("MissingPermission")
+    private void refreshPairedDevices() {
+        pairedListContainer.removeAllViews();
+        String savedAddr = Prefs.getBtAddress(this);
+        String savedName = Prefs.getBtName(this);
+        channelPill.setText("通道 " + Prefs.getBtChannel(this));
+
+        if (!savedAddr.isEmpty()) {
+            boundDeviceText.setText("当前绑定：" + (savedName.isEmpty() ? savedAddr : savedName) + "  (" + savedAddr + ")");
+        } else {
+            boundDeviceText.setText("未绑定设备：点击下方已配对电脑，或启动后自动探测");
+        }
+
+        if (!hasBtPermission()) {
+            pairedListContainer.addView(makeEmptyDeviceHint("请先授予「附近设备 / 蓝牙」权限"));
+            return;
+        }
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (adapter == null) {
+            pairedListContainer.addView(makeEmptyDeviceHint("当前平板不支持蓝牙"));
+            return;
+        }
+        if (!adapter.isEnabled()) {
+            pairedListContainer.addView(makeEmptyDeviceHint("平板蓝牙未开启，打开后将自动重连"));
+            return;
+        }
+        Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+        if (bonded == null || bonded.isEmpty()) {
+            pairedListContainer.addView(makeEmptyDeviceHint("还没有已配对设备，请先去「系统蓝牙设置」配对电脑"));
+            return;
+        }
+
+        List<BluetoothDevice> devices = new ArrayList<>(bonded);
+        Collections.sort(devices, (a, b) -> {
+            boolean aSaved = savedAddr.equalsIgnoreCase(a.getAddress());
+            boolean bSaved = savedAddr.equalsIgnoreCase(b.getAddress());
+            if (aSaved != bSaved) return aSaved ? -1 : 1;
+            String an = a.getName() == null ? "" : a.getName();
+            String bn = b.getName() == null ? "" : b.getName();
+            return an.compareToIgnoreCase(bn);
+        });
+
+        int limit = Math.min(devices.size(), 5);
+        for (int idx = 0; idx < limit; idx++) {
+            BluetoothDevice d = devices.get(idx);
+            String addr = d.getAddress();
+            String name = (d.getName() != null && !d.getName().isEmpty()) ? d.getName() : addr;
+            boolean selected = savedAddr.equalsIgnoreCase(addr);
+            pairedListContainer.addView(makeDeviceRow(name, addr, selected),
+                    lpMatchWrap(0, 0, 0, idx == limit - 1 ? 0 : 8));
+        }
+    }
+
+    private View makeDeviceRow(String name, String addr, boolean selected) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(selected ? ACCENT_SOFT : BG_INPUT);
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), selected ? ACCENT_BORDER : BORDER_CARD);
+        row.setBackground(new RippleDrawable(ColorStateList.valueOf(Color.parseColor("#18000000")), bg, null));
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+
+        TextView nameTv = new TextView(this);
+        nameTv.setText(name);
+        nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+        nameTv.setTextColor(selected ? ACCENT : TEXT_PRIMARY);
+        texts.addView(nameTv);
+
+        TextView addrTv = new TextView(this);
+        addrTv.setText(addr);
+        addrTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        addrTv.setTypeface(Typeface.MONOSPACE);
+        addrTv.setTextColor(TEXT_MUTED);
+        texts.addView(addrTv, lpWrap(0, 1, 0, 0));
+
+        row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView badge = new TextView(this);
+        badge.setText(selected ? "✓ 已选" : "连接");
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setTextColor(selected ? ACCENT : TEXT_SECONDARY);
+        row.addView(badge, lpWrap(8, 0, 0, 0));
+
+        row.setOnClickListener(v -> {
+            Prefs.setBtDevice(this, addr, name);
+            refreshPairedDevices();
+            startBtService();
+            Toast.makeText(this, "正在蓝牙连接 " + name, Toast.LENGTH_SHORT).show();
+        });
+        return row;
+    }
+
+    private View makeEmptyDeviceHint(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTextColor(TEXT_MUTED);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(12), dp(14), dp(12), dp(14));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(BG_INPUT);
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), BORDER_CARD);
+        tv.setBackground(bg);
+        return tv;
+    }
+
+    private void showChannelDialog() {
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setText(String.valueOf(Prefs.getBtChannel(this)));
+        input.setHint("1 - 30，默认 12");
+        int pad = dp(20);
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setPadding(pad, dp(8), pad, 0);
+        wrap.addView(input, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        new AlertDialog.Builder(this)
+                .setTitle("RFCOMM 蓝牙通道")
+                .setMessage("需与电脑端显示的通道号一致（默认 12，避免与 JustSayIt 的 10 冲突）")
+                .setView(wrap)
+                .setPositiveButton("保存并重连", (d, w) -> {
+                    try {
+                        int ch = Integer.parseInt(input.getText().toString().trim());
+                        if (ch >= 1 && ch <= 30) {
+                            Prefs.setBtChannel(this, ch);
+                            channelPill.setText("通道 " + ch);
+                            if (Prefs.isServiceRunning(this)) startBtService();
+                        } else {
+                            Toast.makeText(this, "请输入 1 到 30 之间的数字", Toast.LENGTH_SHORT).show();
+                        }
+                    } catch (Exception e) {
+                        Toast.makeText(this, "通道号无效", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private View buildOptionsCard() {
@@ -403,15 +566,17 @@ public class MainActivity extends Activity {
 
         card.addView(makeDivider());
 
-        // Permission status chips row
         LinearLayout permRow = new LinearLayout(this);
         permRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        batteryBadge = makePermissionCard("省电白名单", v -> requestIgnoreBattery());
-        permRow.addView(batteryBadge, lpWeight(0, 0, 6, 0));
+        btPermBadge = makePermissionCard("蓝牙权限", v -> requestNeededPermissions());
+        permRow.addView(btPermBadge, lpWeight(0, 0, 5, 0));
 
-        overlayBadge = makePermissionCard("悬浮窗权限", v -> openOverlaySettings());
-        permRow.addView(overlayBadge, lpWeight(6, 0, 0, 0));
+        batteryBadge = makePermissionCard("省电白名单", v -> requestIgnoreBattery());
+        permRow.addView(batteryBadge, lpWeight(3, 0, 3, 0));
+
+        overlayBadge = makePermissionCard("悬浮窗", v -> openOverlaySettings());
+        permRow.addView(overlayBadge, lpWeight(5, 0, 0, 0));
 
         card.addView(permRow, lpMatchWrap(0, 12, 0, 0));
         return card;
@@ -430,7 +595,6 @@ public class MainActivity extends Activity {
         titleRow.addView(timeChip, lpWrap(0, 0, 0, 0));
         card.addView(titleRow, lpMatchWrap(0, 0, 0, 12));
 
-        // Rounded image container
         FrameLayout previewBox = new FrameLayout(this);
         previewBox.setMinimumHeight(dp(isWide ? 310 : 220));
         GradientDrawable boxBg = new GradientDrawable();
@@ -471,7 +635,7 @@ public class MainActivity extends Activity {
         emptyPlaceholder.addView(emptyTitle, lpWrap(0, 12, 0, 4));
 
         TextView emptyDesc = new TextView(this);
-        emptyDesc.setText("在电脑上按 Win + Shift + S 截图后将自动出现在这里");
+        emptyDesc.setText("电脑截图后将通过蓝牙自动传输并写入剪贴板");
         emptyDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         emptyDesc.setTextColor(TEXT_MUTED);
         emptyDesc.setGravity(Gravity.CENTER);
@@ -482,8 +646,7 @@ public class MainActivity extends Activity {
 
         card.addView(previewBox, lpMatchWrap(0, 0, 0, 12));
 
-        // Meta chips row
-        metaChipsRow = new LinearLayout(this);
+        LinearLayout metaChipsRow = new LinearLayout(this);
         metaChipsRow.setOrientation(LinearLayout.HORIZONTAL);
         metaChipsRow.setGravity(Gravity.CENTER_VERTICAL);
         dimsChip = makeMetaPill("未接收");
@@ -492,38 +655,69 @@ public class MainActivity extends Activity {
         metaChipsRow.addView(sizeChip, lpWrap(0, 0, 0, 0));
         card.addView(metaChipsRow, lpMatchWrap(0, 0, 0, 14));
 
-        // Recopy button
         Button recopyBtn = makeSoftActionButton("重新写入这张图片到剪贴板", ACCENT, ACCENT_SOFT, ACCENT_BORDER);
-        recopyBtn.setOnClickListener(v -> ClipFetcher.recopyLatestLocal(this));
+        recopyBtn.setOnClickListener(v -> ClipWriter.recopyLatestLocal(this));
         card.addView(recopyBtn, lpMatchWrap(0, 0, 0, 0));
 
         return card;
     }
 
-    private void runLanDiscover() {
-        discoverChip.setText("搜索中...");
-        discoverChip.setEnabled(false);
-        new Thread(() -> {
-            LanDiscovery.FoundServer found = LanDiscovery.discover(2200);
-            runOnUiThread(() -> {
-                discoverChip.setText("自动发现");
-                discoverChip.setEnabled(true);
-                if (found != null) {
-                    serverInput.setText(found.addr);
-                    Prefs.setServer(this, found.addr);
-                    String label = found.hostname.isEmpty() ? found.addr : (found.hostname + " (" + found.addr + ")");
-                    Toast.makeText(this, "已发现电脑：" + label, Toast.LENGTH_SHORT).show();
-                } else {
-                    Toast.makeText(this, "局域网未发现 ClipShot 电脑端，请确认在同一 Wi-Fi 且电脑端已启动", Toast.LENGTH_LONG).show();
-                }
-            });
-        }).start();
+    private View buildQuickGuideCard() {
+        LinearLayout card = makeCard();
+        card.addView(makeSectionTitle("蓝牙使用流程"));
+
+        LinearLayout steps = new LinearLayout(this);
+        steps.setOrientation(LinearLayout.HORIZONTAL);
+        steps.addView(makeStepItem("1", "蓝牙配对", "系统设置配对电脑一次"), lpWeight(0, 0, 10, 0));
+        steps.addView(makeStepItem("2", "自动接收", "截图经蓝牙写进剪贴板"), lpWeight(0, 0, 10, 0));
+        steps.addView(makeStepItem("3", "笔记粘贴", "享做笔记长按「粘贴」"), lpWeight(0, 0, 0, 0));
+        card.addView(steps, lpMatchWrap(0, 12, 0, 0));
+        return card;
     }
 
-    private void saveServer() {
-        String normalized = Prefs.normalizeAddr(serverInput.getText().toString());
-        Prefs.setServer(this, normalized);
-        serverInput.setText(normalized);
+    private View makeStepItem(String num, String title, String desc) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(12), dp(12), dp(12), dp(12));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(BG_INPUT);
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), BORDER_CARD);
+        box.setBackground(bg);
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView badge = new TextView(this);
+        badge.setText(num);
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setTextColor(ACCENT);
+        badge.setGravity(Gravity.CENTER);
+        GradientDrawable bBg = new GradientDrawable();
+        bBg.setShape(GradientDrawable.OVAL);
+        bBg.setColor(ACCENT_SOFT);
+        badge.setBackground(bBg);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        bLp.setMargins(0, 0, dp(7), 0);
+        head.addView(badge, bLp);
+
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextColor(TEXT_PRIMARY);
+        head.addView(t);
+
+        box.addView(head);
+
+        TextView d = new TextView(this);
+        d.setText(desc);
+        d.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        d.setTextColor(TEXT_MUTED);
+        box.addView(d, lpWrap(0, 5, 0, 0));
+        return box;
     }
 
     private void refreshStatusUi() {
@@ -539,16 +733,16 @@ public class MainActivity extends Activity {
             dotColor = Color.parseColor("#10B981");
             pillBgColor = EMERALD_SOFT;
             textColor = EMERALD;
-            pillLabel = "已连接";
+            pillLabel = "蓝牙已连接";
             mainToggleBtn.setText("重新连接");
         } else if (Prefs.STATE_CONNECTING.equals(state)) {
             dotColor = AMBER;
             pillBgColor = AMBER_SOFT;
             textColor = AMBER;
-            pillLabel = "连接中";
-            mainToggleBtn.setText("重新连接");
+            pillLabel = "自动连接中";
+            mainToggleBtn.setText("立即重试");
         } else {
-            mainToggleBtn.setText("启动后台接收");
+            mainToggleBtn.setText("自动连接电脑");
         }
 
         GradientDrawable pillBg = new GradientDrawable();
@@ -567,17 +761,16 @@ public class MainActivity extends Activity {
     }
 
     private void refreshPermissionsUi() {
+        stylePermissionBadge(btPermBadge, "蓝牙权限", hasBtPermission());
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         boolean batteryOk = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
         stylePermissionBadge(batteryBadge, "省电白名单", batteryOk);
-
-        boolean overlayOk = Settings.canDrawOverlays(this);
-        stylePermissionBadge(overlayBadge, "悬浮窗权限", overlayOk);
+        stylePermissionBadge(overlayBadge, "悬浮窗", Settings.canDrawOverlays(this));
     }
 
     private void stylePermissionBadge(TextView tv, String name, boolean granted) {
         if (granted) {
-            tv.setText("✓  " + name);
+            tv.setText("✓ " + name);
             tv.setTextColor(EMERALD);
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(EMERALD_SOFT);
@@ -585,7 +778,7 @@ public class MainActivity extends Activity {
             bg.setStroke(dp(1), EMERALD_BORDER);
             tv.setBackground(bg);
         } else {
-            tv.setText("去开启  " + name);
+            tv.setText("去授权 " + name);
             tv.setTextColor(TEXT_SECONDARY);
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(SLATE_SOFT);
@@ -596,7 +789,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshPreview() {
-        File latest = new File(ClipFileProvider.getStorageDir(this), ClipFetcher.LATEST_FILE_NAME);
+        File latest = new File(ClipFileProvider.getStorageDir(this), ClipWriter.LATEST_FILE_NAME);
         if (!latest.exists() || latest.length() == 0) {
             previewImage.setVisibility(View.GONE);
             emptyPlaceholder.setVisibility(View.VISIBLE);
@@ -664,64 +857,6 @@ public class MainActivity extends Activity {
         return tv;
     }
 
-    private View buildQuickGuideCard() {
-        LinearLayout card = makeCard();
-        card.addView(makeSectionTitle("使用流程"));
-
-        LinearLayout steps = new LinearLayout(this);
-        steps.setOrientation(LinearLayout.HORIZONTAL);
-        steps.addView(makeStepItem("1", "电脑截图", "按 Win + Shift + S"), lpWeight(0, 0, 10, 0));
-        steps.addView(makeStepItem("2", "自动接收", "平板轻震写入剪贴板"), lpWeight(0, 0, 10, 0));
-        steps.addView(makeStepItem("3", "笔记粘贴", "享做笔记长按「粘贴」"), lpWeight(0, 0, 0, 0));
-        card.addView(steps, lpMatchWrap(0, 12, 0, 0));
-        return card;
-    }
-
-    private View makeStepItem(String num, String title, String desc) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(12), dp(12), dp(12), dp(12));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(BG_INPUT);
-        bg.setCornerRadius(dp(12));
-        bg.setStroke(dp(1), BORDER_CARD);
-        box.setBackground(bg);
-
-        LinearLayout head = new LinearLayout(this);
-        head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView badge = new TextView(this);
-        badge.setText(num);
-        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        badge.setTypeface(Typeface.DEFAULT_BOLD);
-        badge.setTextColor(ACCENT);
-        badge.setGravity(Gravity.CENTER);
-        GradientDrawable bBg = new GradientDrawable();
-        bBg.setShape(GradientDrawable.OVAL);
-        bBg.setColor(ACCENT_SOFT);
-        badge.setBackground(bBg);
-        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(20), dp(20));
-        bLp.setMargins(0, 0, dp(7), 0);
-        head.addView(badge, bLp);
-
-        TextView t = new TextView(this);
-        t.setText(title);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setTextColor(TEXT_PRIMARY);
-        head.addView(t);
-
-        box.addView(head);
-
-        TextView d = new TextView(this);
-        d.setText(desc);
-        d.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        d.setTextColor(TEXT_MUTED);
-        box.addView(d, lpWrap(0, 5, 0, 0));
-        return box;
-    }
-
     private View makeSwitchRow(String title, String subtitle, ToggleView sw) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -758,7 +893,6 @@ public class MainActivity extends Activity {
         void onChanged(boolean checked);
     }
 
-    /** Crisp custom pill toggle immune to HarmonyOS/OEM Switch track alpha quirks. */
     private final class ToggleView extends FrameLayout {
         private final View thumb;
         private final GradientDrawable trackBg;
@@ -819,9 +953,7 @@ public class MainActivity extends Activity {
     private View makeDivider() {
         View v = new View(this);
         v.setBackgroundColor(Color.parseColor("#F1F5F9"));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
-        v.setLayoutParams(lp);
+        v.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
         return v;
     }
 
@@ -842,10 +974,10 @@ public class MainActivity extends Activity {
     private TextView makePermissionCard(String label, View.OnClickListener onClick) {
         TextView tv = new TextView(this);
         tv.setText(label);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(10), dp(10), dp(10), dp(10));
+        tv.setPadding(dp(6), dp(9), dp(6), dp(9));
         tv.setOnClickListener(onClick);
         return tv;
     }

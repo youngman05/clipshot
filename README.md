@@ -1,47 +1,61 @@
 # ClipShot
 
-电脑截图秒传平板剪贴板的极简开源工具，专为在平板上用**享做笔记**等手写笔记软件做摘抄设计。
+**纯蓝牙直连**的 Windows 截图秒传平板剪贴板工具，专为在平板上使用**享做笔记**等手写笔记软件做摘抄设计。
 
-在 Windows 上按 `Win + Shift + S` 截图（或复制任意图片）后，图片会通过局域网 Wi-Fi 或 USB 通道实时推送到平板并写入**系统剪贴板**；打开笔记软件，长按画布点击「粘贴」即可插入。
+蓝牙传输方案参考了 [JustSayIt](https://github.com/youngman05/JustSayIt) 的 Windows `AF_BTH` / Classic Bluetooth RFCOMM 固定通道直连架构，并升级为二进制长度前缀帧协议以无损传输 PNG 截图。
+
+在 Windows 上按 `Win + Shift + S` 截图（或复制任意图片）后，图片通过蓝牙自动推送到平板并写入**系统剪贴板**；切到享做笔记，长按画布点击「粘贴」即可插入。
 
 ## 特性
 
-- **零第三方依赖 Android 端**：纯原生 Java + Android SDK 构建，安装包仅几十 KB。
-- **实时 WebSocket 推送**：电脑端监听剪贴板变化后自动转 PNG、去重并推送。
-- **多通道支持**：支持局域网 Wi-Fi（**UDP 一键自动发现**）、Tailscale、USB 数据线（`adb reverse`）。
-- **平板原生响应式 UI**：宽屏自动双栏布局、实时连接状态灯、自定义开关与圆角截图预览卡片。
+- **纯蓝牙自动连接**：无需 USB 数据线、无需同一 Wi-Fi、无需公网/局域网 IP。系统配对一次后，打开 App 或重开蓝牙自动重连。
+- **二进制帧无损传图**：5 字节帧头（`[1B type][4B length]`）直传原始 PNG 字节，无 base64 膨胀。
+- **零重依赖**：
+  - 电脑端仅依赖 `Pillow`（标准库原生 `AF_BTH` 蓝牙 Socket，无需 `pybluez`）。
+  - 平板端纯原生 Java + Android SDK 构建，无 Gradle/AndroidX 包袱，安装包仅 ~40 KB，不需要 `INTERNET` 权限。
+- **默认 RFCOMM 通道 12**：避免与 `JustSayIt` 默认通道 `10` 冲突。
 - **笔记软件友好**：
-  - 支持私有 `FileProvider` URI 与「相册兼容 URI」双模式（单图覆盖，不刷屏相册）。
-  - 可选桌面悬浮球「拉图」，无需切出笔记软件。
-  - 下拉控制中心快捷磁贴「同步截图」。
-  - 通知栏快捷操作按钮 + 一键引导省电白名单。
+  - 私有 `FileProvider` URI 与「相册兼容 URI」双模式（单图覆盖，不刷屏相册）。
+  - 可选桌面悬浮球「拉图」、下拉控制中心快捷磁贴「同步截图」。
+  - 响应式平板双栏 UI，实时状态胶囊、自定义滑动开关与权限状态指示。
 
 ## 项目结构
 
 ```text
 clipshot/
 ├── pc/
-│   └── clipshot_server.py      # Windows 剪贴板监听 + HTTP/WebSocket 服务端 + GUI
+│   ├── bluetooth_server.py     # Windows AF_BTH RFCOMM 二进制帧服务端
+│   └── clipshot_server.py      # 剪贴板监听 + 蓝牙广播 + 桌面 GUI
 ├── android/
 │   ├── AndroidManifest.xml
 │   ├── build_apk.ps1           # 无 Gradle 一键编译签名脚本 (aapt2 + javac + d8)
 │   ├── res/
 │   └── src/com/clipshot/receiver/
-├── start_clipshot.bat          # 启动电脑端 GUI 服务
-└── start_usb_bridge.bat        # 建立 USB adb reverse 端口转发
+│       ├── BtClient.java       # Classic Bluetooth RFCOMM 固定通道客户端
+│       ├── ClipSyncService.java# 自动连接/重连前台服务 + 悬浮球
+│       ├── ClipWriter.java     # PNG 校验 + 写入系统剪贴板
+│       ├── ClipFileProvider.java
+│       ├── ClipTileService.java
+│       ├── MainActivity.java
+│       └── Prefs.java
+└── start_clipshot.bat          # 启动电脑端蓝牙服务 GUI
 ```
 
 ## 快速开始
 
-### 1. 电脑端
+### 1. 首次系统蓝牙配对
 
-需要 Python 3.10+ 及 `Pillow`、`websockets`（可选 `qrcode` 显示二维码）：
+在 **Windows 设置 → 蓝牙和其他设备** 与 **平板系统设置 → 蓝牙** 中完成一次经典蓝牙配对。
+
+### 2. 启动电脑端
+
+仅需 Python 3.10+ 和 `Pillow`：
 
 ```bash
-pip install pillow websockets qrcode
+pip install pillow
 ```
 
-双击 `start_clipshot.bat`，或命令行运行：
+双击 `start_clipshot.bat`，或运行：
 
 ```bash
 python pc/clipshot_server.py
@@ -49,20 +63,18 @@ python pc/clipshot_server.py
 python pc/clipshot_server.py --headless
 ```
 
-### 2. 平板端（编译 APK）
-
-需已安装 Android SDK（含 `build-tools/35.0.0`、`platforms/android-35`）与 JDK 11+：
+### 3. 编译并安装平板端
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File android\build_apk.ps1
 adb install -r ClipShot.apk
 ```
 
-### 3. 使用
+### 4. 使用
 
-1. 在平板打开 **ClipShot**，填入电脑端显示的局域网地址（或 USB 模式下使用 `127.0.0.1:18765` 并运行 `start_usb_bridge.bat`）。
-2. 点击「启动后台接收」，建议同时开启「关闭省电限制」。
-3. 电脑上截图，回到享做笔记长按画布点「粘贴」即可。
+1. 打开平板端 **ClipShot**，授予「蓝牙 / 附近设备」权限。
+2. 点击已配对列表中的电脑（或直接等 App 自动探测连接），后续打开 App 或重开蓝牙都会自动重连。
+3. 电脑按 `Win + Shift + S` 截图，平板轻震提示后，在享做笔记长按画布点「粘贴」即可。
 
 ## License
 

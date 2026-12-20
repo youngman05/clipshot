@@ -1,5 +1,6 @@
 package com.clipshot.receiver;
 
+import android.content.Intent;
 import android.service.quicksettings.Tile;
 import android.service.quicksettings.TileService;
 
@@ -15,11 +16,8 @@ public class ClipTileService extends TileService {
 
     @Override
     public void onClick() {
-        new Thread(() -> ClipFetcher.fetchAndCopy(
-                getApplicationContext(),
-                Prefs.getServer(getApplicationContext()),
-                true,
-                true
-        )).start();
+        Intent i = new Intent(getApplicationContext(), ClipSyncService.class);
+        i.setAction(ClipSyncService.ACTION_PULL);
+        getApplicationContext().startForegroundService(i);
     }
 }

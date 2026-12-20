@@ -1,33 +1,38 @@
 #!/usr/bin/env python3
-"""ClipShot PC Server: watches Windows clipboard images and pushes them to Android/HarmonyOS tablets."""
+"""ClipShot PC Server: watches Windows clipboard images and pushes them over Bluetooth RFCOMM."""
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import hashlib
 import io
 import json
+import os
 import queue
 import socket
-import subprocess
+import sys
+import tempfile
 import threading
 import time
-import urllib.parse
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime
-from http import HTTPStatus
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from PIL import Image, ImageGrab
-from websockets.asyncio.server import ServerConnection, serve
-from websockets.datastructures import Headers
-from websockets.http11 import Request, Response
 
-DEFAULT_PORT = 18765
-DISCOVERY_PORT = 18766
-DISCOVERY_QUERY = b"CLIPSHOT_DISCOVER"
+# Allow running both as "python pc/clipshot_server.py" and as module import
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bluetooth_server import (
+    DEFAULT_BLUETOOTH_CHANNEL,
+    FRAME_JSON,
+    BluetoothPeer,
+    BluetoothServer,
+    find_available_channel,
+    get_bluetooth_address,
+)
+
+APP_NAME = "ClipShot"
 SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 
 
@@ -41,10 +46,67 @@ class ImageMeta:
     timestamp: str
     source: str
 
-    def to_ws_payload(self) -> str:
+    def to_message(self) -> dict[str, Any]:
         data = asdict(self)
-        data["type"] = "image"
-        return json.dumps(data, ensure_ascii=False)
+        data["type"] = "image_meta"
+        return data
+
+
+def get_config_path() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    base = Path(local_app_data) / APP_NAME if local_app_data else Path.home() / ".local" / "share" / APP_NAME
+    return base / "desktop.json"
+
+
+def load_bluetooth_channel(bt_address: str, preferred: int = DEFAULT_BLUETOOTH_CHANNEL) -> int:
+    path = get_config_path()
+    saved: dict[str, Any] = {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            saved = raw
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        pass
+
+    channel = saved.get("bluetooth_channel", preferred)
+    try:
+        channel = int(channel)
+        if not 1 <= channel <= 30:
+            channel = preferred
+    except (TypeError, ValueError):
+        channel = preferred
+
+    if bt_address and "bluetooth_channel" not in saved:
+        found = find_available_channel(bt_address, preferred)
+        if found is not None:
+            channel = found
+
+    if bt_address:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix="desktop.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                json.dump(
+                    {
+                        "bluetooth_address": bt_address,
+                        "bluetooth_channel": channel,
+                        "device_name": socket.gethostname(),
+                    },
+                    tmp,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            os.replace(tmp_path, path)
+        except OSError:
+            pass
+    return channel
 
 
 class ClipboardStore:
@@ -76,31 +138,6 @@ class ClipboardStore:
     def get_latest(self) -> tuple[Optional[ImageMeta], Optional[bytes]]:
         with self._lock:
             return self._meta, self._png_bytes
-
-
-def get_local_ips() -> list[tuple[str, str]]:
-    ips: list[tuple[str, str]] = []
-    seen = set()
-    try:
-        hostname = socket.gethostname()
-        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
-            ip = info[4][0]
-            if ip.startswith("127.") or ip.startswith("169.254.") or ip in seen:
-                continue
-            seen.add(ip)
-            label = "Tailscale" if ip.startswith("100.") else "局域网"
-            ips.append((label, ip))
-    except OSError:
-        pass
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
-            ip = s.getsockname()[0]
-            if ip not in seen and not ip.startswith("127."):
-                ips.insert(0, ("局域网", ip))
-    except OSError:
-        pass
-    return ips
 
 
 def image_to_png_bytes(img: Image.Image) -> tuple[bytes, int, int]:
@@ -138,105 +175,20 @@ def grab_clipboard_image() -> Optional[tuple[bytes, int, int, str]]:
     return None
 
 
-def make_html_page(port: int, meta: Optional[ImageMeta], ips: list[tuple[str, str]], clients: int) -> bytes:
-    ip_items = "".join(
-        f'<div class="addr-row"><span class="label">{label}</span><code>{ip}:{port}</code></div>'
-        for label, ip in ips
-    )
-    if meta:
-        preview = (
-            f'<div class="meta">#{meta.id} · {meta.width} × {meta.height} · '
-            f"{meta.size // 1024} KB · {meta.timestamp}</div>"
-            f'<img src="/api/latest.png?t={meta.id}" alt="latest" />'
-        )
-    else:
-        preview = '<div class="empty">暂无截图。请在电脑上按 Win + Shift + S 截图或复制图片。</div>'
-
-    badge_cls = "pill ok" if clients > 0 else "pill"
-    badge_text = f"已连接 {clients} 台平板" if clients > 0 else "等待平板连接"
-
-    html = f"""<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ClipShot 服务端</title>
-<style>
-  * {{ box-sizing: border-box; }}
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
-          background: #F2F4F8; color: #0F172A; margin: 0; padding: 28px 16px; }}
-  .wrap {{ max-width: 780px; margin: 0 auto; }}
-  .header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }}
-  h1 {{ margin: 0; font-size: 24px; letter-spacing: -0.02em; }}
-  .sub {{ margin: 2px 0 0; color: #64748B; font-size: 13px; }}
-  .pill {{ padding: 6px 14px; border-radius: 999px; font-size: 12px; font-weight: 600;
-           background: #F1F5F9; color: #475569; }}
-  .pill.ok {{ background: #ECFDF5; color: #059669; }}
-  .card {{ background: #FFFFFF; border: 1px solid #E5E9F2; border-radius: 16px;
-           padding: 18px 20px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(15,23,42,0.03); }}
-  .card h2 {{ margin: 0 0 12px; font-size: 15px; }}
-  .addr-row {{ display: flex; justify-content: space-between; align-items: center;
-               padding: 8px 0; border-bottom: 1px solid #F1F5F9; font-size: 14px; }}
-  .addr-row:last-child {{ border-bottom: 0; }}
-  .label {{ color: #64748B; }}
-  code {{ background: #F1F5F9; color: #0F172A; padding: 4px 10px; border-radius: 8px;
-          font-family: ui-monospace, Consolas, monospace; font-size: 13px; }}
-  .meta {{ color: #64748B; font-size: 12px; margin-bottom: 12px; }}
-  img {{ display: block; max-width: 100%; border-radius: 12px; border: 1px solid #E5E9F2; }}
-  .empty {{ padding: 36px 16px; text-align: center; color: #64748B; background: #F8FAFC;
-            border-radius: 12px; font-size: 13px; }}
-</style>
-</head>
-<body>
-  <div class="wrap">
-    <div class="header">
-      <div>
-        <h1>ClipShot</h1>
-        <p class="sub">电脑截图秒传平板剪贴板</p>
-      </div>
-      <span class="{badge_cls}">{badge_text}</span>
-    </div>
-    <div class="card">
-      <h2>连接地址</h2>
-      <div class="addr-row"><span class="label">USB 数据线 (adb reverse)</span><code>127.0.0.1:{port}</code></div>
-      {ip_items}
-    </div>
-    <div class="card">
-      <h2>最新截图</h2>
-      {preview}
-    </div>
-  </div>
-</body>
-</html>"""
-    return html.encode("utf-8")
-
-
-def build_response(status: HTTPStatus, content_type: str, body: bytes) -> Response:
-    headers = Headers(
-        [
-            ("Content-Type", content_type),
-            ("Content-Length", str(len(body))),
-            ("Cache-Control", "no-store"),
-            ("Access-Control-Allow-Origin", "*"),
-        ]
-    )
-    return Response(int(status), status.phrase, headers, body)
-
-
-class ClipShotServer:
-    def __init__(self, port: int = DEFAULT_PORT, poll_interval: float = 0.4, on_event=None) -> None:
-        self.port = port
+class ClipShotBluetoothApp:
+    def __init__(self, channel: Optional[int] = None, poll_interval: float = 0.4, on_event=None) -> None:
         self.poll_interval = poll_interval
         self.on_event = on_event
+        self.hostname = socket.gethostname()
+        self.bt_address = get_bluetooth_address() or ""
+        self.channel = channel if channel is not None else load_bluetooth_channel(self.bt_address)
         self.store = ClipboardStore()
         self.auto_watch = True
         self._stop_flag = threading.Event()
-        self._clients: set[ServerConnection] = set()
-        self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._ws_notify_event: Optional[asyncio.Event] = None
-        self._thread: Optional[threading.Thread] = None
+        self._peers: set[BluetoothPeer] = set()
+        self._peers_lock = threading.Lock()
         self._watch_thread: Optional[threading.Thread] = None
-        self._discovery_thread: Optional[threading.Thread] = None
+        self._bt_server: Optional[BluetoothServer] = None
 
     def _emit(self, kind: str, data=None) -> None:
         if self.on_event:
@@ -245,13 +197,81 @@ class ClipShotServer:
             except Exception:
                 pass
 
-    def client_count(self) -> int:
-        return len(self._clients)
+    def peer_count(self) -> int:
+        with self._peers_lock:
+            return len(self._peers)
+
+    def _handle_peer(self, peer: BluetoothPeer) -> None:
+        with self._peers_lock:
+            self._peers.add(peer)
+            count = len(self._peers)
+        self._emit("clients", count)
+
+        try:
+            peer.send_json(
+                {
+                    "type": "hello",
+                    "server": "ClipShot/2.0",
+                    "name": self.hostname,
+                    "channel": self.channel,
+                }
+            )
+            # Push latest screenshot on connect if available
+            meta, png_bytes = self.store.get_latest()
+            if meta is not None and png_bytes is not None:
+                peer.send_image(meta.to_message(), png_bytes)
+
+            while not self._stop_flag.is_set():
+                frame_type, payload = peer.recv_frame()
+                if frame_type != FRAME_JSON:
+                    continue
+                try:
+                    msg = json.loads(payload.decode("utf-8"))
+                except Exception:
+                    continue
+                kind = msg.get("type")
+                if kind == "ping":
+                    peer.send_json({"type": "pong"})
+                elif kind == "pull_latest":
+                    meta, png_bytes = self.store.get_latest()
+                    if meta is not None and png_bytes is not None:
+                        peer.send_image(meta.to_message(), png_bytes)
+                    else:
+                        peer.send_json({"type": "no_image", "message": "电脑端暂无截图"})
+        except (ConnectionError, OSError, ValueError):
+            pass
+        finally:
+            with self._peers_lock:
+                self._peers.discard(peer)
+                count = len(self._peers)
+            self._emit("clients", count)
+
+    def broadcast_image(self, meta: ImageMeta, png_bytes: bytes) -> int:
+        with self._peers_lock:
+            peers = list(self._peers)
+        sent = 0
+        stale: list[BluetoothPeer] = []
+        msg = meta.to_message()
+        for peer in peers:
+            try:
+                peer.send_image(msg, png_bytes)
+                sent += 1
+            except (OSError, ConnectionError):
+                stale.append(peer)
+        if stale:
+            with self._peers_lock:
+                for p in stale:
+                    self._peers.discard(p)
+                count = len(self._peers)
+            for p in stale:
+                p.close()
+            self._emit("clients", count)
+        return sent
 
     def push_bytes(self, png_bytes: bytes, width: int, height: int, source: str) -> Optional[ImageMeta]:
         meta = self.store.update_image(png_bytes, width, height, source)
         if meta is not None:
-            self._schedule_broadcast(meta)
+            threading.Thread(target=self.broadcast_image, args=(meta, png_bytes), daemon=True).start()
             self._emit("image", meta)
         return meta
 
@@ -262,196 +282,14 @@ class ClipShotServer:
         png_bytes, w, h, src = result
         meta = self.store.update_image(png_bytes, w, h, src)
         if meta is None:
-            meta, _ = self.store.get_latest()
-            if meta is not None:
-                self._schedule_broadcast(meta)
-                self._emit("image", meta)
-                return True, f"已重新推送 #{meta.id} ({meta.width} × {meta.height})"
-            return False, "推送失败"
-        self._schedule_broadcast(meta)
-        self._emit("image", meta)
-        return True, f"已推送 #{meta.id} ({meta.width} × {meta.height})"
-
-    def _schedule_broadcast(self, meta: ImageMeta) -> None:
-        loop = self._loop
-        if loop and not loop.is_closed():
-            asyncio.run_coroutine_threadsafe(self._broadcast(meta), loop)
-
-    async def _broadcast(self, meta: ImageMeta) -> None:
-        if self._ws_notify_event is not None:
-            self._ws_notify_event.set()
-            self._ws_notify_event.clear()
-        if not self._clients:
-            return
-        payload = meta.to_ws_payload()
-        stale: list[ServerConnection] = []
-        for ws in list(self._clients):
-            try:
-                await ws.send(payload)
-            except Exception:
-                stale.append(ws)
-        for ws in stale:
-            self._clients.discard(ws)
-        if stale:
-            self._emit("clients", len(self._clients))
-
-    async def _process_request(self, connection: ServerConnection, request: Request) -> Optional[Response]:
-        parsed = urllib.parse.urlparse(request.path)
-        path = parsed.path
-
-        if path == "/ws":
-            return None
-
-        if path in ("/", "/index.html"):
-            meta, _ = self.store.get_latest()
-            body = make_html_page(self.port, meta, get_local_ips(), len(self._clients))
-            return build_response(HTTPStatus.OK, "text/html; charset=utf-8", body)
-
-        if path == "/api/info":
-            meta, _ = self.store.get_latest()
-            payload = {
-                "app": "ClipShot",
-                "version": "1.1",
-                "port": self.port,
-                "clients": len(self._clients),
-                "ips": [{"label": lbl, "ip": ip} for lbl, ip in get_local_ips()],
-                "latest": asdict(meta) if meta else None,
-            }
-            return build_response(
-                HTTPStatus.OK,
-                "application/json; charset=utf-8",
-                json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            )
-
-        if path == "/api/latest":
-            meta, _ = self.store.get_latest()
-            if meta is None:
-                return build_response(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"error":"no_image"}')
-            return build_response(
-                HTTPStatus.OK,
-                "application/json; charset=utf-8",
-                json.dumps(asdict(meta), ensure_ascii=False).encode("utf-8"),
-            )
-
-        if path == "/api/latest.png":
             meta, png_bytes = self.store.get_latest()
-            if meta is None or png_bytes is None:
-                return build_response(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"error":"no_image"}')
-            headers = Headers(
-                [
-                    ("Content-Type", "image/png"),
-                    ("Content-Length", str(len(png_bytes))),
-                    ("Cache-Control", "no-store"),
-                    ("Access-Control-Allow-Origin", "*"),
-                    ("X-ClipShot-Hash", meta.hash),
-                    ("X-ClipShot-Id", str(meta.id)),
-                    ("X-ClipShot-Width", str(meta.width)),
-                    ("X-ClipShot-Height", str(meta.height)),
-                ]
-            )
-            return Response(int(HTTPStatus.OK), HTTPStatus.OK.phrase, headers, png_bytes)
-
-        if path == "/api/events":
-            qs = urllib.parse.parse_qs(parsed.query)
-            since = (qs.get("since") or [""])[0]
-            try:
-                timeout = max(1.0, min(float((qs.get("timeout") or ["20"])[0]), 30.0))
-            except ValueError:
-                timeout = 20.0
-            meta, _ = self.store.get_latest()
-            if meta is not None and meta.hash != since:
-                return build_response(
-                    HTTPStatus.OK,
-                    "application/json; charset=utf-8",
-                    json.dumps(asdict(meta), ensure_ascii=False).encode("utf-8"),
-                )
-            if self._ws_notify_event is not None:
-                try:
-                    await asyncio.wait_for(self._ws_notify_event.wait(), timeout=timeout)
-                except asyncio.TimeoutError:
-                    return build_response(HTTPStatus.NO_CONTENT, "text/plain", b"")
-            meta, _ = self.store.get_latest()
-            if meta is not None and meta.hash != since:
-                return build_response(
-                    HTTPStatus.OK,
-                    "application/json; charset=utf-8",
-                    json.dumps(asdict(meta), ensure_ascii=False).encode("utf-8"),
-                )
-            return build_response(HTTPStatus.NO_CONTENT, "text/plain", b"")
-
-        if path == "/api/ping":
-            return build_response(HTTPStatus.OK, "text/plain; charset=utf-8", b"pong")
-
-        return build_response(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
-
-    async def _ws_handler(self, ws: ServerConnection) -> None:
-        self._clients.add(ws)
-        self._emit("clients", len(self._clients))
-        try:
-            await ws.send(json.dumps({"type": "hello", "server": "ClipShot/1.1"}))
-            meta, _ = self.store.get_latest()
-            if meta is not None:
-                await ws.send(meta.to_ws_payload())
-            async for message in ws:
-                if isinstance(message, str) and message == "ping":
-                    await ws.send('{"type":"pong"}')
-        except Exception:
-            pass
-        finally:
-            self._clients.discard(ws)
-            self._emit("clients", len(self._clients))
-
-    async def _run_async(self) -> None:
-        self._ws_notify_event = asyncio.Event()
-        async with serve(
-            self._ws_handler,
-            "0.0.0.0",
-            self.port,
-            process_request=self._process_request,
-            ping_interval=15,
-            ping_timeout=15,
-            max_size=2 * 1024 * 1024,
-        ):
-            self._emit("started", self.port)
-            while not self._stop_flag.is_set():
-                await asyncio.sleep(0.25)
-
-    def _run_server_thread(self) -> None:
-        self._loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self._loop)
-        try:
-            self._loop.run_until_complete(self._run_async())
-        except Exception as exc:
-            self._emit("error", str(exc))
-        finally:
-            self._loop.close()
-
-    def _run_discovery_responder(self) -> None:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.settimeout(1.0)
-        try:
-            sock.bind(("0.0.0.0", DISCOVERY_PORT))
-        except OSError:
-            sock.close()
-            return
-        hostname = socket.gethostname()
-        reply = f"CLIPSHOT_HERE:{self.port}:{hostname}".encode("utf-8")
-        try:
-            while not self._stop_flag.is_set():
-                try:
-                    data, addr = sock.recvfrom(256)
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-                if data.strip() == DISCOVERY_QUERY:
-                    try:
-                        sock.sendto(reply, addr)
-                    except OSError:
-                        pass
-        finally:
-            sock.close()
+        if meta is None or png_bytes is None:
+            return False, "推送失败"
+        sent = self.broadcast_image(meta, png_bytes)
+        self._emit("image", meta)
+        if sent > 0:
+            return True, f"已通过蓝牙推送 #{meta.id} ({meta.width} × {meta.height})"
+        return True, f"已捕获 #{meta.id}，等待平板蓝牙连接"
 
     def _watch_clipboard(self) -> None:
         initial = grab_clipboard_image()
@@ -469,41 +307,30 @@ class ClipShotServer:
                     png_bytes, w, h, src = result
                     meta = self.store.update_image(png_bytes, w, h, src)
                     if meta is not None:
-                        self._schedule_broadcast(meta)
+                        self.broadcast_image(meta, png_bytes)
                         self._emit("image", meta)
             time.sleep(self.poll_interval)
 
     def start(self) -> None:
         self._stop_flag.clear()
-        self._thread = threading.Thread(target=self._run_server_thread, daemon=True)
-        self._watch_thread = threading.Thread(target=self._watch_clipboard, daemon=True)
-        self._discovery_thread = threading.Thread(target=self._run_discovery_responder, daemon=True)
-        self._thread.start()
+        self._bt_server = BluetoothServer(
+            self.bt_address,
+            self.channel,
+            self._handle_peer,
+            on_ready=lambda ch: self._emit("started", ch),
+            on_error=lambda err: self._emit("error", err),
+        )
+        self._bt_server.start()
+        self._watch_thread = threading.Thread(target=self._watch_clipboard, name="clipshot-watch", daemon=True)
         self._watch_thread.start()
-        self._discovery_thread.start()
 
     def stop(self) -> None:
         self._stop_flag.set()
+        if self._bt_server is not None:
+            self._bt_server.stop()
 
 
-def setup_adb_reverse(port: int) -> tuple[bool, str]:
-    try:
-        res = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=5)
-        lines = [ln.strip() for ln in res.stdout.splitlines()[1:] if ln.strip()]
-        online = [ln for ln in lines if ln.endswith("\tdevice") or " device" in ln]
-        if not online:
-            return False, "未检测到已开启 USB 调试的平板"
-        rev = subprocess.run(["adb", "reverse", f"tcp:{port}", f"tcp:{port}"], capture_output=True, text=True, timeout=5)
-        if rev.returncode == 0:
-            return True, f"USB 通道已建立 (127.0.0.1:{port})"
-        return False, f"adb reverse 失败：{rev.stderr.strip()}"
-    except FileNotFoundError:
-        return False, "未找到 adb 命令"
-    except Exception as exc:
-        return False, f"执行失败：{exc}"
-
-
-def run_gui(port: int) -> None:
+def run_gui(channel: Optional[int]) -> None:
     import ctypes
     import tkinter as tk
     from PIL import ImageTk
@@ -512,11 +339,6 @@ def run_gui(port: int) -> None:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
-
-    try:
-        import qrcode
-    except ImportError:
-        qrcode = None
 
     BG_PAGE = "#F2F4F8"
     BG_CARD = "#FFFFFF"
@@ -532,14 +354,14 @@ def run_gui(port: int) -> None:
     FONT = "Microsoft YaHei UI"
 
     events: queue.Queue = queue.Queue()
-    server = ClipShotServer(port=port, on_event=lambda k, d: events.put((k, d)))
-    server.start()
+    app = ClipShotBluetoothApp(channel=channel, on_event=lambda k, d: events.put((k, d)))
+    app.start()
 
     root = tk.Tk()
-    root.title("ClipShot")
+    root.title("ClipShot — 蓝牙截图同步")
     root.configure(bg=BG_PAGE)
-    root.geometry("820x560")
-    root.minsize(740, 500)
+    root.geometry("820x540")
+    root.minsize(740, 480)
 
     def make_card(parent, padx=18, pady=16):
         return tk.Frame(
@@ -552,8 +374,8 @@ def run_gui(port: int) -> None:
             pady=pady,
         )
 
-    def make_btn(parent, text, command, bg=ACCENT, fg="#FFFFFF", border=None):
-        btn = tk.Button(
+    def make_btn(parent, text, command, bg=ACCENT, fg="#FFFFFF"):
+        return tk.Button(
             parent,
             text=text,
             command=command,
@@ -566,11 +388,8 @@ def run_gui(port: int) -> None:
             cursor="hand2",
             font=(FONT, 9, "bold"),
             padx=14,
-            pady=8,
-            highlightthickness=1 if border else 0,
-            highlightbackground=border if border else bg,
+            pady=9,
         )
-        return btn
 
     outer = tk.Frame(root, bg=BG_PAGE, padx=22, pady=18)
     outer.pack(fill=tk.BOTH, expand=True)
@@ -584,7 +403,7 @@ def run_gui(port: int) -> None:
     tk.Label(title_box, text="ClipShot", bg=BG_PAGE, fg=TEXT_PRIMARY, font=(FONT, 17, "bold")).pack(anchor="w")
     tk.Label(
         title_box,
-        text="电脑截图秒传平板剪贴板 · 支持局域网自动发现",
+        text="蓝牙直连 · 电脑截图秒传平板剪贴板",
         bg=BG_PAGE,
         fg=TEXT_MUTED,
         font=(FONT, 9),
@@ -592,7 +411,7 @@ def run_gui(port: int) -> None:
 
     pill_label = tk.Label(
         header,
-        text="● 等待平板连接",
+        text="● 等待平板蓝牙连接",
         bg=SLATE_SOFT,
         fg=TEXT_SECONDARY,
         font=(FONT, 9, "bold"),
@@ -601,7 +420,7 @@ def run_gui(port: int) -> None:
     )
     pill_label.pack(side=tk.RIGHT, anchor="center")
 
-    # Body 2 columns
+    # 2-column body
     body = tk.Frame(outer, bg=BG_PAGE)
     body.pack(fill=tk.BOTH, expand=True)
     body.columnconfigure(0, weight=5, uniform="col")
@@ -614,35 +433,32 @@ def run_gui(port: int) -> None:
     right = tk.Frame(body, bg=BG_PAGE)
     right.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
 
-    # Left Card 1: Connection
-    addr_card = make_card(left)
-    addr_card.pack(fill=tk.X, pady=(0, 14))
-    tk.Label(addr_card, text="平板连接地址", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT, 11, "bold")).pack(anchor="w", pady=(0, 8))
+    # Left Card 1: Bluetooth Info
+    bt_card = make_card(left)
+    bt_card.pack(fill=tk.X, pady=(0, 14))
+    tk.Label(bt_card, text="本机蓝牙服务", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT, 11, "bold")).pack(anchor="w", pady=(0, 10))
 
-    ips = get_local_ips()
-    rows = [("USB 直连", f"127.0.0.1:{port}")] + [(lbl, f"{ip}:{port}") for lbl, ip in ips]
-
-    def copy_text(val: str) -> None:
-        root.clipboard_clear()
-        root.clipboard_append(val)
-        status_label.configure(text=f"已复制地址: {val}")
-
-    for idx, (lbl, addr) in enumerate(rows):
-        row = tk.Frame(addr_card, bg=BG_CARD)
-        row.pack(fill=tk.X, pady=3)
-        tk.Label(row, text=lbl, bg=BG_CARD, fg=TEXT_MUTED, font=(FONT, 9), width=10, anchor="w").pack(side=tk.LEFT)
+    info_rows = [
+        ("电脑名称", app.hostname),
+        ("蓝牙地址", app.bt_address or "未检测到"),
+        ("RFCOMM 通道", str(app.channel)),
+    ]
+    for lbl, val in info_rows:
+        r = tk.Frame(bt_card, bg=BG_CARD)
+        r.pack(fill=tk.X, pady=4)
+        tk.Label(r, text=lbl, bg=BG_CARD, fg=TEXT_MUTED, font=(FONT, 9), width=11, anchor="w").pack(side=tk.LEFT)
         tk.Label(
-            row,
-            text=addr,
+            r,
+            text=val,
             bg=SLATE_SOFT,
             fg=TEXT_PRIMARY,
             font=("Consolas", 10),
             padx=10,
             pady=4,
             anchor="w",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 6))
-        make_btn(row, "复制", lambda a=addr: copy_text(a), bg=ACCENT_SOFT, fg=ACCENT).pack(side=tk.RIGHT)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
+    # Left Card 2: Controls
     ctrl_card = make_card(left)
     ctrl_card.pack(fill=tk.X, pady=(0, 14))
     tk.Label(ctrl_card, text="快捷控制", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT, 11, "bold")).pack(anchor="w", pady=(0, 8))
@@ -652,54 +468,50 @@ def run_gui(port: int) -> None:
         ctrl_card,
         text="自动监听 Windows 剪贴板图片",
         variable=auto_var,
-        command=lambda: setattr(server, "auto_watch", auto_var.get()),
+        command=lambda: setattr(app, "auto_watch", auto_var.get()),
         bg=BG_CARD,
         fg=TEXT_PRIMARY,
         activebackground=BG_CARD,
         selectcolor=BG_CARD,
         font=(FONT, 9),
-    ).pack(anchor="w", pady=(0, 8))
-
-    btn_bar = tk.Frame(ctrl_card, bg=BG_CARD)
-    btn_bar.pack(fill=tk.X)
+    ).pack(anchor="w", pady=(0, 10))
 
     def on_manual_push() -> None:
-        _, msg = server.force_push_clipboard()
+        _, msg = app.force_push_clipboard()
         status_label.configure(text=msg)
 
-    def on_usb_reverse() -> None:
-        _, msg = setup_adb_reverse(port)
-        status_label.configure(text=msg)
+    make_btn(ctrl_card, "立即通过蓝牙推送当前图片", on_manual_push, bg=ACCENT, fg="#FFFFFF").pack(fill=tk.X)
 
-    make_btn(btn_bar, "立即推送当前图片", on_manual_push, bg=ACCENT, fg="#FFFFFF").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
-    make_btn(btn_bar, "建立 USB 通道", on_usb_reverse, bg=EMERALD_SOFT, fg=EMERALD).pack(side=tk.RIGHT)
+    status_label = tk.Label(
+        ctrl_card,
+        text="正在启动蓝牙监听...",
+        bg=BG_CARD,
+        fg=TEXT_MUTED,
+        font=(FONT, 8),
+        anchor="w",
+        wraplength=300,
+    )
+    status_label.pack(fill=tk.X, pady=(10, 0))
 
-    status_label = tk.Label(ctrl_card, text="服务启动中...", bg=BG_CARD, fg=TEXT_MUTED, font=(FONT, 8), anchor="w", wraplength=300)
-    status_label.pack(fill=tk.X, pady=(8, 0))
+    # Left Card 3: Pairing guide
+    guide_card = make_card(left, padx=18, pady=14)
+    guide_card.pack(fill=tk.BOTH, expand=True)
+    tk.Label(guide_card, text="首次配对步骤", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT, 10, "bold")).pack(anchor="w", pady=(0, 6))
+    tk.Label(
+        guide_card,
+        text=(
+            "1. 在 Windows 与平板的系统设置中完成经典蓝牙配对\n"
+            "2. 打开平板端 ClipShot，选择这台电脑（后续自动重连）\n"
+            "3. 电脑按 Win + Shift + S 截图，享做笔记长按「粘贴」"
+        ),
+        bg=BG_CARD,
+        fg=TEXT_SECONDARY,
+        font=(FONT, 8),
+        justify="left",
+        wraplength=310,
+    ).pack(anchor="w")
 
-    # Left Card 3: QR
-    qr_card = make_card(left, padx=16, pady=12)
-    qr_card.pack(fill=tk.BOTH, expand=True)
-    qr_row = tk.Frame(qr_card, bg=BG_CARD)
-    qr_row.pack(fill=tk.BOTH, expand=True)
-
-    qr_img_label = tk.Label(qr_row, bg=BG_CARD)
-    qr_img_label.pack(side=tk.LEFT, padx=(0, 14))
-    qr_info = tk.Frame(qr_row, bg=BG_CARD)
-    qr_info.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-    tk.Label(qr_info, text="手机 / 平板预览", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT, 10, "bold")).pack(anchor="w", pady=(8, 4))
-    primary_ip = ips[0][1] if ips else "127.0.0.1"
-    qr_url = f"http://{primary_ip}:{port}/"
-    tk.Label(qr_info, text="扫码打开网页版预览页，\n或在平板 App 点「自动发现」。", bg=BG_CARD, fg=TEXT_MUTED, font=(FONT, 8), justify="left").pack(anchor="w")
-    tk.Label(qr_info, text=qr_url, bg=BG_CARD, fg=ACCENT, font=("Consolas", 8)).pack(anchor="w", pady=(6, 0))
-
-    if qrcode is not None:
-        qr_img = qrcode.make(qr_url).resize((106, 106), Image.Resampling.NEAREST)
-        qr_photo = ImageTk.PhotoImage(qr_img)
-        qr_img_label.configure(image=qr_photo)
-        qr_img_label.image = qr_photo  # type: ignore[attr-defined]
-
-    # Right Card: Large Screenshot Preview
+    # Right Card: Large Preview
     prev_card = make_card(right)
     prev_card.pack(fill=tk.BOTH, expand=True)
 
@@ -713,7 +525,7 @@ def run_gui(port: int) -> None:
     preview_box.pack(fill=tk.BOTH, expand=True)
     preview_label = tk.Label(
         preview_box,
-        text="按 Win + Shift + S 截图\n图片将自动显示在这里并同步到平板",
+        text="按 Win + Shift + S 截图\n图片将通过蓝牙无损发送到平板剪贴板",
         bg=SLATE_SOFT,
         fg=TEXT_MUTED,
         font=(FONT, 9),
@@ -726,17 +538,18 @@ def run_gui(port: int) -> None:
             while True:
                 kind, data = events.get_nowait()
                 if kind == "started":
-                    status_label.configure(text=f"运行中 · 端口 {data} · UDP 自动发现 {DISCOVERY_PORT}")
+                    status_label.configure(text=f"蓝牙监听中 · RFCOMM 通道 {data}")
                 elif kind == "error":
-                    status_label.configure(text=f"服务异常: {data}")
+                    status_label.configure(text=f"蓝牙异常：{data}")
+                    pill_label.configure(text="● 蓝牙未就绪", bg="#FEF2F2", fg="#DC2626")
                 elif kind == "clients":
                     if data > 0:
-                        pill_label.configure(text=f"● 已连接 {data} 台平板", bg=EMERALD_SOFT, fg=EMERALD)
+                        pill_label.configure(text=f"● 蓝牙已连接 {data} 台平板", bg=EMERALD_SOFT, fg=EMERALD)
                     else:
-                        pill_label.configure(text="● 等待平板连接", bg=SLATE_SOFT, fg=TEXT_SECONDARY)
+                        pill_label.configure(text="● 等待平板蓝牙连接", bg=SLATE_SOFT, fg=TEXT_SECONDARY)
                 elif kind == "image" and isinstance(data, ImageMeta):
                     meta_label.configure(text=f"{data.width}×{data.height} · {data.size // 1024}KB")
-                    _, png_bytes = server.store.get_latest()
+                    _, png_bytes = app.store.get_latest()
                     if png_bytes:
                         im = Image.open(io.BytesIO(png_bytes))
                         im.thumbnail((390, 390), Image.Resampling.LANCZOS)
@@ -748,7 +561,7 @@ def run_gui(port: int) -> None:
         root.after(150, poll_events)
 
     def on_close() -> None:
-        server.stop()
+        app.stop()
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
@@ -756,41 +569,43 @@ def run_gui(port: int) -> None:
     root.mainloop()
 
 
-def run_headless(port: int) -> None:
+def run_headless(channel: Optional[int]) -> None:
     def log_event(kind: str, data) -> None:
         if kind == "started":
-            ips = ", ".join(f"{lbl}={ip}:{data}" for lbl, ip in get_local_ips())
-            print(f"[ClipShot] 服务已启动: USB=127.0.0.1:{data}, {ips} (UDP 发现端口 {DISCOVERY_PORT})", flush=True)
+            print(
+                f"[ClipShot BT] 蓝牙监听已启动: {app.hostname} ({app.bt_address}) 通道 {data}",
+                flush=True,
+            )
         elif kind == "clients":
-            print(f"[ClipShot] 当前连接平板数: {data}", flush=True)
+            print(f"[ClipShot BT] 当前已连接平板数: {data}", flush=True)
         elif kind == "image":
             print(
-                f"[ClipShot] 已捕获图片 #{data.id}: {data.width}x{data.height}, {data.size // 1024} KB ({data.source})",
+                f"[ClipShot BT] 已捕获图片 #{data.id}: {data.width}x{data.height}, {data.size // 1024} KB ({data.source})",
                 flush=True,
             )
         elif kind == "error":
-            print(f"[ClipShot] 错误: {data}", flush=True)
+            print(f"[ClipShot BT] 错误: {data}", flush=True)
 
-    server = ClipShotServer(port=port, on_event=log_event)
-    server.start()
+    app = ClipShotBluetoothApp(channel=channel, on_event=log_event)
+    app.start()
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        print("\n[ClipShot] 正在停止...", flush=True)
-        server.stop()
+        print("\n[ClipShot BT] 正在停止...", flush=True)
+        app.stop()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="ClipShot PC clipboard image server")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Listen port (default 18765)")
+    parser = argparse.ArgumentParser(description="ClipShot PC Bluetooth RFCOMM server")
+    parser.add_argument("--channel", type=int, default=None, help="RFCOMM channel (default 12)")
     parser.add_argument("--headless", action="store_true", help="Run without tkinter GUI")
     args = parser.parse_args()
 
     if args.headless:
-        run_headless(args.port)
+        run_headless(args.channel)
     else:
-        run_gui(args.port)
+        run_gui(args.channel)
 
 
 if __name__ == "__main__":

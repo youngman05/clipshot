@@ -16,18 +16,14 @@ import android.os.Vibrator;
 import android.provider.MediaStore;
 import android.widget.Toast;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 
-public final class ClipFetcher {
+public final class ClipWriter {
     public static final String ACTION_UPDATED = "com.clipshot.receiver.UPDATED";
     public static final String EXTRA_STATUS = "status";
     public static final String EXTRA_INFO = "info";
@@ -36,80 +32,39 @@ public final class ClipFetcher {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final byte[] PNG_MAGIC = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47};
 
-    private ClipFetcher() {}
+    private ClipWriter() {}
 
-    public static final class FetchResult {
-        public final boolean ok;
-        public final String message;
-        public final String hash;
-        public final int width;
-        public final int height;
-        public final int sizeBytes;
-
-        FetchResult(boolean ok, String message, String hash, int width, int height, int sizeBytes) {
-            this.ok = ok;
-            this.message = message;
-            this.hash = hash;
-            this.width = width;
-            this.height = height;
-            this.sizeBytes = sizeBytes;
+    public static String saveAndCopy(
+            Context ctx,
+            byte[] pngBytes,
+            String hash,
+            int width,
+            int height,
+            boolean vibrateOnSuccess,
+            boolean showToast
+    ) {
+        if (pngBytes == null || pngBytes.length < 8 || !startsWithPngMagic(pngBytes)) {
+            return null;
         }
-    }
-
-    public static FetchResult fetchAndCopy(Context ctx, String serverAddr, boolean vibrateOnSuccess, boolean showToast) {
-        String base = "http://" + Prefs.normalizeAddr(serverAddr);
-        HttpURLConnection conn = null;
         try {
-            URL url = new URL(base + "/api/latest.png");
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(4000);
-            conn.setReadTimeout(8000);
-            conn.setRequestMethod("GET");
-            conn.setUseCaches(false);
-            int code = conn.getResponseCode();
-            if (code == 404) {
-                return new FetchResult(false, "电脑端暂无截图", "", 0, 0, 0);
-            }
-            if (code != 200) {
-                return new FetchResult(false, "拉取失败 HTTP " + code, "", 0, 0, 0);
-            }
-
-            String hash = safeHeader(conn, "X-ClipShot-Hash");
-            int width = parseIntSafe(safeHeader(conn, "X-ClipShot-Width"));
-            int height = parseIntSafe(safeHeader(conn, "X-ClipShot-Height"));
-
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            try (InputStream is = conn.getInputStream()) {
-                byte[] buf = new byte[16384];
-                int n;
-                while ((n = is.read(buf)) != -1) {
-                    bos.write(buf, 0, n);
-                }
-            }
-            byte[] data = bos.toByteArray();
-            if (data.length < 8 || !startsWithPngMagic(data)) {
-                return new FetchResult(false, "返回内容不是有效 PNG 图片", "", 0, 0, 0);
-            }
-
             File dir = ClipFileProvider.getStorageDir(ctx);
             File latest = new File(dir, LATEST_FILE_NAME);
             try (FileOutputStream fos = new FileOutputStream(latest)) {
-                fos.write(data);
+                fos.write(pngBytes);
                 fos.flush();
             }
 
-            // Use a timestamped filename too so Android treats every new image as a fresh URI
             String uniqueName = "clip_" + System.currentTimeMillis() + ".png";
             File uniqueFile = new File(dir, uniqueName);
             try (FileOutputStream fos = new FileOutputStream(uniqueFile)) {
-                fos.write(data);
+                fos.write(pngBytes);
                 fos.flush();
             }
             cleanupOldFiles(dir, uniqueName);
 
             Uri clipUri;
             if (Prefs.isGalleryUri(ctx)) {
-                Uri mediaUri = writeToMediaStore(ctx, data);
+                Uri mediaUri = writeToMediaStore(ctx, pngBytes);
                 clipUri = (mediaUri != null) ? mediaUri : ClipFileProvider.buildImageUri(uniqueName);
             } else {
                 clipUri = ClipFileProvider.buildImageUri(uniqueName);
@@ -117,14 +72,16 @@ public final class ClipFetcher {
 
             String ts = new SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(new Date());
             String dims = (width > 0 && height > 0) ? (width + " × " + height) : "PNG";
-            String sizeStr = (data.length / 1024) + " KB";
+            String sizeStr = (pngBytes.length / 1024) + " KB";
             String info = dims + "  ·  " + sizeStr + "  ·  " + ts;
 
-            Prefs.setLastHash(ctx, hash);
+            if (hash != null && !hash.isEmpty()) {
+                Prefs.setLastHash(ctx, hash);
+            }
             Prefs.setLastMeta(ctx, info, dims, sizeStr, ts);
 
             final Uri finalUri = clipUri;
-            final String msg = "已写入剪贴板 · " + dims;
+            final String msg = "已通过蓝牙写入剪贴板 · " + dims;
             MAIN.post(() -> {
                 copyUriToClipboard(ctx, finalUri);
                 if (vibrateOnSuccess && Prefs.isVibrate(ctx)) {
@@ -135,12 +92,9 @@ public final class ClipFetcher {
                 }
                 broadcast(ctx, msg, info);
             });
-
-            return new FetchResult(true, msg, hash, width, height, data.length);
+            return msg;
         } catch (Exception e) {
-            return new FetchResult(false, "连接电脑失败: " + e.getMessage(), "", 0, 0, 0);
-        } finally {
-            if (conn != null) conn.disconnect();
+            return null;
         }
     }
 
@@ -151,12 +105,7 @@ public final class ClipFetcher {
             MAIN.post(() -> Toast.makeText(ctx, "本地暂无缓存图片", Toast.LENGTH_SHORT).show());
             return false;
         }
-        Uri uri;
-        if (Prefs.isGalleryUri(ctx)) {
-            uri = ClipFileProvider.buildImageUri(LATEST_FILE_NAME);
-        } else {
-            uri = ClipFileProvider.buildImageUri(LATEST_FILE_NAME);
-        }
+        Uri uri = ClipFileProvider.buildImageUri(LATEST_FILE_NAME);
         final Uri finalUri = uri;
         MAIN.post(() -> {
             copyUriToClipboard(ctx, finalUri);
@@ -175,7 +124,6 @@ public final class ClipFetcher {
     private static Uri writeToMediaStore(Context ctx, byte[] pngBytes) {
         ContentResolver resolver = ctx.getContentResolver();
         try {
-            // Delete previous ClipShot relay image so gallery stays clean
             String selection = MediaStore.Images.Media.DISPLAY_NAME + "=?";
             String[] args = new String[]{"ClipShot_Latest.png"};
             if (Build.VERSION.SDK_INT >= 29) {
@@ -218,7 +166,6 @@ public final class ClipFetcher {
         for (File f : files) {
             String name = f.getName();
             if (name.startsWith("clip_") && !name.equals(keepName)) {
-                // Keep only latest 3 unique files to avoid breaking recent paste URI
                 if (System.currentTimeMillis() - f.lastModified() > 10 * 60 * 1000L) {
                     f.delete();
                 }
@@ -248,18 +195,5 @@ public final class ClipFetcher {
             if (data[i] != PNG_MAGIC[i]) return false;
         }
         return true;
-    }
-
-    private static String safeHeader(HttpURLConnection conn, String name) {
-        String v = conn.getHeaderField(name);
-        return v == null ? "" : v.trim();
-    }
-
-    private static int parseIntSafe(String s) {
-        try {
-            return Integer.parseInt(s);
-        } catch (Exception e) {
-            return 0;
-        }
     }
 }

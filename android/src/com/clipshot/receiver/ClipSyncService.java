@@ -1,12 +1,18 @@
 package com.clipshot.receiver;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
@@ -22,8 +28,13 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
 
 public class ClipSyncService extends Service {
     public static final String ACTION_START = "com.clipshot.receiver.START";
@@ -32,13 +43,19 @@ public class ClipSyncService extends Service {
     public static final String ACTION_RECOPY = "com.clipshot.receiver.RECOPY";
     public static final String ACTION_UPDATE_FLOAT = "com.clipshot.receiver.UPDATE_FLOAT";
 
-    private static final String CHANNEL_ID = "clipshot_channel";
+    private static final String CHANNEL_ID = "clipshot_bt_channel";
     private static final int NOTIF_ID = 1001;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile boolean running = false;
-    private volatile WsClient activeClient;
+    private volatile BtClient activeClient;
+    private volatile boolean connected = false;
+    private volatile long lastPongAt = 0L;
     private Thread workerThread;
+    private Thread heartbeatThread;
+
+    private volatile JSONObject pendingMeta;
+    private boolean btReceiverRegistered = false;
 
     private WindowManager windowManager;
     private LinearLayout floatingView;
@@ -46,11 +63,40 @@ public class ClipSyncService extends Service {
     private TextView floatingLabel;
     private WindowManager.LayoutParams floatParams;
 
+    private final BroadcastReceiver btStateReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) return;
+            int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
+            if (state == BluetoothAdapter.STATE_ON && running) {
+                updateStatus(Prefs.STATE_CONNECTING, "蓝牙已开启，正在自动连接...");
+                BtClient c = activeClient;
+                if (c != null) c.close();
+            } else if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
+                updateStatus(Prefs.STATE_CONNECTING, "平板蓝牙已关闭，等待重新开启...");
+                BtClient c = activeClient;
+                if (c != null) c.close();
+            }
+        }
+    };
+
     @Override
     public void onCreate() {
         super.onCreate();
         createChannel();
         windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+        registerBtReceiver();
+    }
+
+    private void registerBtReceiver() {
+        if (btReceiverRegistered) return;
+        IntentFilter filter = new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(btStateReceiver, filter, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(btStateReceiver, filter);
+        }
+        btReceiverRegistered = true;
     }
 
     @Override
@@ -62,12 +108,15 @@ public class ClipSyncService extends Service {
             return START_NOT_STICKY;
         }
         if (ACTION_PULL.equals(action)) {
-            ensureForeground("正在拉取最新图片...");
-            triggerManualPull();
+            if (!running) {
+                startForegroundAndLoop();
+            } else {
+                requestPullLatest();
+            }
             return START_STICKY;
         }
         if (ACTION_RECOPY.equals(action)) {
-            ClipFetcher.recopyLatestLocal(this);
+            ClipWriter.recopyLatestLocal(this);
             return START_STICKY;
         }
         if (ACTION_UPDATE_FLOAT.equals(action)) {
@@ -84,20 +133,199 @@ public class ClipSyncService extends Service {
     }
 
     private void startForegroundAndLoop() {
-        String target = Prefs.getServer(this);
         Prefs.setServiceRunning(this, true);
-        Prefs.setConnStatus(this, Prefs.STATE_CONNECTING, "正在连接 " + target);
-        ensureForeground("正在连接 " + target);
+        String name = Prefs.getBtName(this);
+        String msg = name.isEmpty() ? "正在自动搜索已配对电脑..." : ("正在蓝牙连接 " + name + "...");
+        Prefs.setConnStatus(this, Prefs.STATE_CONNECTING, msg);
+        ensureForeground(msg);
         refreshFloatingOverlay();
 
         if (running) {
-            WsClient old = activeClient;
+            // Reconnect immediately if user switched paired PC or channel
+            BtClient old = activeClient;
             if (old != null) old.close();
             return;
         }
         running = true;
-        workerThread = new Thread(this::wsLoop, "ClipShot-WS");
+        workerThread = new Thread(this::btLoop, "ClipShot-BT");
         workerThread.start();
+        heartbeatThread = new Thread(this::heartbeatLoop, "ClipShot-HB");
+        heartbeatThread.start();
+    }
+
+    private void requestPullLatest() {
+        new Thread(() -> {
+            BtClient c = activeClient;
+            if (connected && c != null && c.sendJson("{\"type\":\"pull_latest\"}")) {
+                flashFloatingText("拉取中");
+            } else {
+                mainHandler.post(() -> Toast.makeText(
+                        ClipSyncService.this, "蓝牙未连接，正在重连电脑...", Toast.LENGTH_SHORT).show());
+                if (c != null) c.close();
+            }
+        }, "ClipShot-Pull").start();
+    }
+
+    private boolean hasBtPermission() {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    @SuppressWarnings("MissingPermission")
+    private List<BluetoothDevice> candidateDevices(BluetoothAdapter adapter) {
+        List<BluetoothDevice> list = new ArrayList<>();
+        String savedAddr = Prefs.getBtAddress(this);
+        Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+        if (bonded == null || bonded.isEmpty()) return list;
+
+        if (!savedAddr.isEmpty()) {
+            for (BluetoothDevice d : bonded) {
+                if (savedAddr.equalsIgnoreCase(d.getAddress())) {
+                    list.add(d);
+                    return list; // Strictly try the chosen PC when explicitly selected
+                }
+            }
+        }
+        // Auto-probe all paired devices if none bound yet
+        list.addAll(bonded);
+        return list;
+    }
+
+    @SuppressWarnings("MissingPermission")
+    private void btLoop() {
+        while (running) {
+            if (!hasBtPermission()) {
+                updateStatus(Prefs.STATE_CONNECTING, "请在 App 中授予「附近设备/蓝牙」权限");
+                sleepQuietly(3000);
+                continue;
+            }
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter == null) {
+                updateStatus(Prefs.STATE_STOPPED, "设备不支持蓝牙");
+                break;
+            }
+            if (!adapter.isEnabled()) {
+                updateStatus(Prefs.STATE_CONNECTING, "平板蓝牙未开启，等待开启后自动连接...");
+                sleepQuietly(3000);
+                continue;
+            }
+
+            List<BluetoothDevice> targets = candidateDevices(adapter);
+            if (targets.isEmpty()) {
+                updateStatus(Prefs.STATE_CONNECTING, "未找到已配对电脑，请先在系统蓝牙中配对");
+                sleepQuietly(4000);
+                continue;
+            }
+
+            int channel = Prefs.getBtChannel(this);
+            boolean reachedAny = false;
+
+            for (BluetoothDevice dev : targets) {
+                if (!running) break;
+                final String devAddr = dev.getAddress();
+                final String devName = (dev.getName() != null && !dev.getName().isEmpty()) ? dev.getName() : devAddr;
+                updateStatus(Prefs.STATE_CONNECTING, "正在连接 " + devName + " (通道 " + channel + ")...");
+
+                final boolean[] opened = {false};
+                BtClient client = new BtClient(adapter, devAddr, channel, new BtClient.Listener() {
+                    @Override
+                    public void onOpen() {
+                        opened[0] = true;
+                        connected = true;
+                        lastPongAt = System.currentTimeMillis();
+                        // Remember automatically discovered PC
+                        if (Prefs.getBtAddress(ClipSyncService.this).isEmpty()) {
+                            Prefs.setBtDevice(ClipSyncService.this, devAddr, devName);
+                        }
+                        updateStatus(Prefs.STATE_CONNECTED, "已连接 " + devName);
+                    }
+
+                    @Override
+                    public void onJson(String jsonText) {
+                        try {
+                            JSONObject obj = new JSONObject(jsonText);
+                            String type = obj.optString("type");
+                            if ("pong".equals(type)) {
+                                lastPongAt = System.currentTimeMillis();
+                            } else if ("hello".equals(type)) {
+                                String pcName = obj.optString("name", devName);
+                                if (!pcName.isEmpty()) {
+                                    Prefs.setBtDevice(ClipSyncService.this, devAddr, pcName);
+                                    updateStatus(Prefs.STATE_CONNECTED, "已连接 " + pcName);
+                                }
+                            } else if ("image_meta".equals(type)) {
+                                pendingMeta = obj;
+                            } else if ("no_image".equals(type)) {
+                                mainHandler.post(() -> Toast.makeText(
+                                        ClipSyncService.this, "电脑端暂无截图", Toast.LENGTH_SHORT).show());
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+
+                    @Override
+                    public void onImage(byte[] pngBytes) {
+                        JSONObject meta = pendingMeta;
+                        pendingMeta = null;
+                        String hash = (meta != null) ? meta.optString("hash", "") : "";
+                        int w = (meta != null) ? meta.optInt("width", 0) : 0;
+                        int h = (meta != null) ? meta.optInt("height", 0) : 0;
+                        String msg = ClipWriter.saveAndCopy(
+                                ClipSyncService.this, pngBytes, hash, w, h, true, false);
+                        if (msg != null) {
+                            updateStatus(Prefs.STATE_CONNECTED, msg);
+                            flashFloatingText("已复制");
+                        }
+                    }
+
+                    @Override
+                    public void onClose(String reason) {
+                        connected = false;
+                        pendingMeta = null;
+                        if (running && opened[0]) {
+                            updateStatus(Prefs.STATE_CONNECTING, "连接断开，正在重连...");
+                        }
+                    }
+                });
+
+                activeClient = client;
+                client.runBlocking();
+                connected = false;
+
+                if (opened[0]) {
+                    reachedAny = true;
+                    break;
+                }
+            }
+
+            if (!running) break;
+            if (!reachedAny) {
+                updateStatus(Prefs.STATE_CONNECTING, "未连上电脑端 ClipShot，3 秒后自动重试...");
+            }
+            sleepQuietly(3000);
+        }
+    }
+
+    private void heartbeatLoop() {
+        while (running) {
+            sleepQuietly(15000);
+            if (!running) break;
+            BtClient c = activeClient;
+            if (connected && c != null) {
+                if (System.currentTimeMillis() - lastPongAt > 40000L) {
+                    c.close();
+                } else {
+                    c.sendJson("{\"type\":\"ping\"}");
+                }
+            }
+        }
+    }
+
+    private void sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+        }
     }
 
     private void ensureForeground(String text) {
@@ -110,98 +338,21 @@ public class ClipSyncService extends Service {
         if (nm != null) {
             nm.notify(NOTIF_ID, buildNotification(text));
         }
-        ClipFetcher.broadcast(this, text, Prefs.getLastInfo(this));
+        ClipWriter.broadcast(this, text, Prefs.getLastInfo(this));
         updateFloatingDotColor(state);
-    }
-
-    private void triggerManualPull() {
-        new Thread(() -> {
-            ClipFetcher.FetchResult res = ClipFetcher.fetchAndCopy(
-                    ClipSyncService.this,
-                    Prefs.getServer(ClipSyncService.this),
-                    true,
-                    true
-            );
-            updateStatus(Prefs.getConnState(ClipSyncService.this), res.message);
-            flashFloatingText(res.ok ? "已复制" : "失败");
-        }, "ClipShot-Pull").start();
-    }
-
-    private void wsLoop() {
-        while (running) {
-            String addr = Prefs.normalizeAddr(Prefs.getServer(this));
-            String host = addr;
-            int port = 18765;
-            int colon = addr.lastIndexOf(':');
-            if (colon > 0) {
-                host = addr.substring(0, colon);
-                try {
-                    port = Integer.parseInt(addr.substring(colon + 1));
-                } catch (NumberFormatException ignored) {
-                }
-            }
-
-            final String currentAddr = addr;
-            WsClient client = new WsClient(host, port, "/ws", new WsClient.Listener() {
-                @Override
-                public void onOpen() {
-                    updateStatus(Prefs.STATE_CONNECTED, "已连接 " + currentAddr);
-                }
-
-                @Override
-                public void onMessage(String text) {
-                    try {
-                        JSONObject obj = new JSONObject(text);
-                        String type = obj.optString("type");
-                        if ("image".equals(type)) {
-                            String hash = obj.optString("hash", "");
-                            if (!hash.isEmpty() && hash.equals(Prefs.getLastHash(ClipSyncService.this))) {
-                                return;
-                            }
-                            ClipFetcher.FetchResult res = ClipFetcher.fetchAndCopy(
-                                    ClipSyncService.this,
-                                    currentAddr,
-                                    true,
-                                    false
-                            );
-                            updateStatus(Prefs.STATE_CONNECTED, res.message);
-                            if (res.ok) {
-                                flashFloatingText("已复制");
-                            }
-                        }
-                    } catch (Exception ignored) {
-                    }
-                }
-
-                @Override
-                public void onClose(String reason) {
-                    if (running) {
-                        updateStatus(Prefs.STATE_CONNECTING, "重连中 · " + reason);
-                    }
-                }
-            });
-
-            activeClient = client;
-            client.runBlocking();
-
-            if (!running) break;
-            try {
-                Thread.sleep(2500);
-            } catch (InterruptedException e) {
-                break;
-            }
-        }
     }
 
     private void stopEverything() {
         running = false;
+        connected = false;
         Prefs.setServiceRunning(this, false);
-        Prefs.setConnStatus(this, Prefs.STATE_STOPPED, "后台服务已停止");
-        WsClient c = activeClient;
+        Prefs.setConnStatus(this, Prefs.STATE_STOPPED, "后台蓝牙服务已停止");
+        BtClient c = activeClient;
         if (c != null) c.close();
         if (workerThread != null) workerThread.interrupt();
+        if (heartbeatThread != null) heartbeatThread.interrupt();
         removeFloatingOverlay();
-        ClipFetcher.broadcast(this, "后台服务已停止", Prefs.getLastInfo(this));
+        ClipWriter.broadcast(this, "后台蓝牙服务已停止", Prefs.getLastInfo(this));
     }
 
     private void refreshFloatingOverlay() {
@@ -292,8 +443,7 @@ public class ClipSyncService extends Service {
                             case MotionEvent.ACTION_CANCEL:
                                 pill.setAlpha(1.0f);
                                 if (!moved && event.getAction() == MotionEvent.ACTION_UP) {
-                                    triggerManualPull();
-                                    flashFloatingText("拉取中");
+                                    requestPullLatest();
                                 }
                                 return true;
                         }
@@ -369,7 +519,7 @@ public class ClipSyncService extends Service {
         return new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notif)
                 .setColor(Color.parseColor("#2563EB"))
-                .setContentTitle("ClipShot 截图同步")
+                .setContentTitle("ClipShot 蓝牙截图同步")
                 .setContentText(text)
                 .setContentIntent(openPi)
                 .setOngoing(true)
@@ -383,13 +533,20 @@ public class ClipSyncService extends Service {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
         NotificationChannel ch = new NotificationChannel(
-                CHANNEL_ID, "ClipShot 后台接收", NotificationManager.IMPORTANCE_LOW);
-        ch.setDescription("保持与电脑的截图推送连接");
+                CHANNEL_ID, "ClipShot 蓝牙同步", NotificationManager.IMPORTANCE_LOW);
+        ch.setDescription("保持与电脑的蓝牙截图推送连接");
         nm.createNotificationChannel(ch);
     }
 
     @Override
     public void onDestroy() {
+        if (btReceiverRegistered) {
+            try {
+                unregisterReceiver(btStateReceiver);
+            } catch (Exception ignored) {
+            }
+            btReceiverRegistered = false;
+        }
         stopEverything();
         super.onDestroy();
     }
