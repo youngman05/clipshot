@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ClipShot PC Server: watches Windows clipboard images and pushes them to Huawei MatePad."""
+"""ClipShot PC Server: watches Windows clipboard images and pushes them to Android/HarmonyOS tablets."""
 
 from __future__ import annotations
 
@@ -8,11 +8,9 @@ import asyncio
 import hashlib
 import io
 import json
-import os
 import queue
 import socket
 import subprocess
-import sys
 import threading
 import time
 import urllib.parse
@@ -28,6 +26,8 @@ from websockets.datastructures import Headers
 from websockets.http11 import Request, Response
 
 DEFAULT_PORT = 18765
+DISCOVERY_PORT = 18766
+DISCOVERY_QUERY = b"CLIPSHOT_DISCOVER"
 SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 
 
@@ -53,7 +53,6 @@ class ClipboardStore:
         self._seq = 0
         self._meta: Optional[ImageMeta] = None
         self._png_bytes: Optional[bytes] = None
-        self._version_event = threading.Event()
 
     def update_image(self, png_bytes: bytes, width: int, height: int, source: str) -> Optional[ImageMeta]:
         digest = hashlib.sha256(png_bytes).hexdigest()
@@ -72,8 +71,6 @@ class ClipboardStore:
             )
             self._meta = meta
             self._png_bytes = png_bytes
-            self._version_event.set()
-            self._version_event.clear()
             return meta
 
     def get_latest(self) -> tuple[Optional[ImageMeta], Optional[bytes]]:
@@ -91,7 +88,7 @@ def get_local_ips() -> list[tuple[str, str]]:
             if ip.startswith("127.") or ip.startswith("169.254.") or ip in seen:
                 continue
             seen.add(ip)
-            label = "Tailscale" if ip.startswith("100.") else "LAN"
+            label = "Tailscale" if ip.startswith("100.") else "局域网"
             ips.append((label, ip))
     except OSError:
         pass
@@ -100,7 +97,7 @@ def get_local_ips() -> list[tuple[str, str]]:
             s.connect(("8.8.8.8", 80))
             ip = s.getsockname()[0]
             if ip not in seen and not ip.startswith("127."):
-                ips.insert(0, ("WLAN/Primary", ip))
+                ips.insert(0, ("局域网", ip))
     except OSError:
         pass
     return ips
@@ -143,16 +140,20 @@ def grab_clipboard_image() -> Optional[tuple[bytes, int, int, str]]:
 
 def make_html_page(port: int, meta: Optional[ImageMeta], ips: list[tuple[str, str]], clients: int) -> bytes:
     ip_items = "".join(
-        f"<li><strong>{label}</strong>: <code>{ip}:{port}</code></li>" for label, ip in ips
+        f'<div class="addr-row"><span class="label">{label}</span><code>{ip}:{port}</code></div>'
+        for label, ip in ips
     )
     if meta:
         preview = (
-            f"<p>最新截图: #{meta.id} | {meta.width}x{meta.height} | "
-            f"{meta.size // 1024} KB | {meta.timestamp} ({meta.source})</p>"
-            f'<img src="/api/latest.png?t={meta.id}" style="max-width:100%;border:1px solid #ddd;border-radius:8px;" />'
+            f'<div class="meta">#{meta.id} · {meta.width} × {meta.height} · '
+            f"{meta.size // 1024} KB · {meta.timestamp}</div>"
+            f'<img src="/api/latest.png?t={meta.id}" alt="latest" />'
         )
     else:
-        preview = "<p>暂无截图。请在电脑上截图（如 Win+Shift+S）或复制图片。</p>"
+        preview = '<div class="empty">暂无截图。请在电脑上按 Win + Shift + S 截图或复制图片。</div>'
+
+    badge_cls = "pill ok" if clients > 0 else "pill"
+    badge_text = f"已连接 {clients} 台平板" if clients > 0 else "等待平板连接"
 
     html = f"""<!doctype html>
 <html lang="zh-CN">
@@ -161,22 +162,49 @@ def make_html_page(port: int, meta: Optional[ImageMeta], ips: list[tuple[str, st
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>ClipShot 服务端</title>
 <style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 720px; margin: 24px auto; padding: 0 16px; color: #222; }}
-  .card {{ background: #f8f9fa; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px; margin-bottom: 16px; }}
-  code {{ background: #e9ecef; padding: 2px 6px; border-radius: 4px; }}
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+          background: #F2F4F8; color: #0F172A; margin: 0; padding: 28px 16px; }}
+  .wrap {{ max-width: 780px; margin: 0 auto; }}
+  .header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }}
+  h1 {{ margin: 0; font-size: 24px; letter-spacing: -0.02em; }}
+  .sub {{ margin: 2px 0 0; color: #64748B; font-size: 13px; }}
+  .pill {{ padding: 6px 14px; border-radius: 999px; font-size: 12px; font-weight: 600;
+           background: #F1F5F9; color: #475569; }}
+  .pill.ok {{ background: #ECFDF5; color: #059669; }}
+  .card {{ background: #FFFFFF; border: 1px solid #E5E9F2; border-radius: 16px;
+           padding: 18px 20px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(15,23,42,0.03); }}
+  .card h2 {{ margin: 0 0 12px; font-size: 15px; }}
+  .addr-row {{ display: flex; justify-content: space-between; align-items: center;
+               padding: 8px 0; border-bottom: 1px solid #F1F5F9; font-size: 14px; }}
+  .addr-row:last-child {{ border-bottom: 0; }}
+  .label {{ color: #64748B; }}
+  code {{ background: #F1F5F9; color: #0F172A; padding: 4px 10px; border-radius: 8px;
+          font-family: ui-monospace, Consolas, monospace; font-size: 13px; }}
+  .meta {{ color: #64748B; font-size: 12px; margin-bottom: 12px; }}
+  img {{ display: block; max-width: 100%; border-radius: 12px; border: 1px solid #E5E9F2; }}
+  .empty {{ padding: 36px 16px; text-align: center; color: #64748B; background: #F8FAFC;
+            border-radius: 12px; font-size: 13px; }}
 </style>
 </head>
 <body>
-  <h2>ClipShot 剪贴板图片服务</h2>
-  <div class="card">
-    <p>已连接平板客户端: <strong>{clients}</strong></p>
-    <ul>
-      <li><strong>USB (adb reverse)</strong>: <code>127.0.0.1:{port}</code></li>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <h1>ClipShot</h1>
+        <p class="sub">电脑截图秒传平板剪贴板</p>
+      </div>
+      <span class="{badge_cls}">{badge_text}</span>
+    </div>
+    <div class="card">
+      <h2>连接地址</h2>
+      <div class="addr-row"><span class="label">USB 数据线 (adb reverse)</span><code>127.0.0.1:{port}</code></div>
       {ip_items}
-    </ul>
-  </div>
-  <div class="card">
-    {preview}
+    </div>
+    <div class="card">
+      <h2>最新截图</h2>
+      {preview}
+    </div>
   </div>
 </body>
 </html>"""
@@ -208,6 +236,7 @@ class ClipShotServer:
         self._ws_notify_event: Optional[asyncio.Event] = None
         self._thread: Optional[threading.Thread] = None
         self._watch_thread: Optional[threading.Thread] = None
+        self._discovery_thread: Optional[threading.Thread] = None
 
     def _emit(self, kind: str, data=None) -> None:
         if self.on_event:
@@ -237,11 +266,11 @@ class ClipShotServer:
             if meta is not None:
                 self._schedule_broadcast(meta)
                 self._emit("image", meta)
-                return True, f"已重新推送 #{meta.id} ({meta.width}x{meta.height})"
+                return True, f"已重新推送 #{meta.id} ({meta.width} × {meta.height})"
             return False, "推送失败"
         self._schedule_broadcast(meta)
         self._emit("image", meta)
-        return True, f"已推送 #{meta.id} ({meta.width}x{meta.height})"
+        return True, f"已推送 #{meta.id} ({meta.width} × {meta.height})"
 
     def _schedule_broadcast(self, meta: ImageMeta) -> None:
         loop = self._loop
@@ -271,9 +300,9 @@ class ClipShotServer:
         path = parsed.path
 
         if path == "/ws":
-            return None  # upgrade to WebSocket
+            return None
 
-        if path == "/" or path == "/index.html":
+        if path in ("/", "/index.html"):
             meta, _ = self.store.get_latest()
             body = make_html_page(self.port, meta, get_local_ips(), len(self._clients))
             return build_response(HTTPStatus.OK, "text/html; charset=utf-8", body)
@@ -282,7 +311,7 @@ class ClipShotServer:
             meta, _ = self.store.get_latest()
             payload = {
                 "app": "ClipShot",
-                "version": "1.0",
+                "version": "1.1",
                 "port": self.port,
                 "clients": len(self._clients),
                 "ips": [{"label": lbl, "ip": ip} for lbl, ip in get_local_ips()],
@@ -297,11 +326,7 @@ class ClipShotServer:
         if path == "/api/latest":
             meta, _ = self.store.get_latest()
             if meta is None:
-                return build_response(
-                    HTTPStatus.NOT_FOUND,
-                    "application/json; charset=utf-8",
-                    b'{"error":"no_image"}',
-                )
+                return build_response(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"error":"no_image"}')
             return build_response(
                 HTTPStatus.OK,
                 "application/json; charset=utf-8",
@@ -311,11 +336,7 @@ class ClipShotServer:
         if path == "/api/latest.png":
             meta, png_bytes = self.store.get_latest()
             if meta is None or png_bytes is None:
-                return build_response(
-                    HTTPStatus.NOT_FOUND,
-                    "application/json; charset=utf-8",
-                    b'{"error":"no_image"}',
-                )
+                return build_response(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"error":"no_image"}')
             headers = Headers(
                 [
                     ("Content-Type", "image/png"),
@@ -334,11 +355,9 @@ class ClipShotServer:
             qs = urllib.parse.parse_qs(parsed.query)
             since = (qs.get("since") or [""])[0]
             try:
-                timeout = float((qs.get("timeout") or ["20"])[0])
-                timeout = max(1.0, min(timeout, 30.0))
+                timeout = max(1.0, min(float((qs.get("timeout") or ["20"])[0]), 30.0))
             except ValueError:
                 timeout = 20.0
-
             meta, _ = self.store.get_latest()
             if meta is not None and meta.hash != since:
                 return build_response(
@@ -369,7 +388,7 @@ class ClipShotServer:
         self._clients.add(ws)
         self._emit("clients", len(self._clients))
         try:
-            await ws.send(json.dumps({"type": "hello", "server": "ClipShot/1.0"}))
+            await ws.send(json.dumps({"type": "hello", "server": "ClipShot/1.1"}))
             meta, _ = self.store.get_latest()
             if meta is not None:
                 await ws.send(meta.to_ws_payload())
@@ -407,8 +426,34 @@ class ClipShotServer:
         finally:
             self._loop.close()
 
+    def _run_discovery_responder(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(1.0)
+        try:
+            sock.bind(("0.0.0.0", DISCOVERY_PORT))
+        except OSError:
+            sock.close()
+            return
+        hostname = socket.gethostname()
+        reply = f"CLIPSHOT_HERE:{self.port}:{hostname}".encode("utf-8")
+        try:
+            while not self._stop_flag.is_set():
+                try:
+                    data, addr = sock.recvfrom(256)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if data.strip() == DISCOVERY_QUERY:
+                    try:
+                        sock.sendto(reply, addr)
+                    except OSError:
+                        pass
+        finally:
+            sock.close()
+
     def _watch_clipboard(self) -> None:
-        # Seed existing clipboard image hash so startup does not re-send stale image unexpectedly
         initial = grab_clipboard_image()
         if initial is not None:
             png_bytes, w, h, src = initial
@@ -432,8 +477,10 @@ class ClipShotServer:
         self._stop_flag.clear()
         self._thread = threading.Thread(target=self._run_server_thread, daemon=True)
         self._watch_thread = threading.Thread(target=self._watch_clipboard, daemon=True)
+        self._discovery_thread = threading.Thread(target=self._run_discovery_responder, daemon=True)
         self._thread.start()
         self._watch_thread.start()
+        self._discovery_thread.start()
 
     def stop(self) -> None:
         self._stop_flag.set()
@@ -441,24 +488,14 @@ class ClipShotServer:
 
 def setup_adb_reverse(port: int) -> tuple[bool, str]:
     try:
-        res = subprocess.run(
-            ["adb", "devices"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+        res = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=5)
         lines = [ln.strip() for ln in res.stdout.splitlines()[1:] if ln.strip()]
         online = [ln for ln in lines if ln.endswith("\tdevice") or " device" in ln]
         if not online:
             return False, "未检测到已开启 USB 调试的平板"
-        rev = subprocess.run(
-            ["adb", "reverse", f"tcp:{port}", f"tcp:{port}"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+        rev = subprocess.run(["adb", "reverse", f"tcp:{port}", f"tcp:{port}"], capture_output=True, text=True, timeout=5)
         if rev.returncode == 0:
-            return True, f"USB 通道已建立：127.0.0.1:{port}"
+            return True, f"USB 通道已建立 (127.0.0.1:{port})"
         return False, f"adb reverse 失败：{rev.stderr.strip()}"
     except FileNotFoundError:
         return False, "未找到 adb 命令"
@@ -467,109 +504,244 @@ def setup_adb_reverse(port: int) -> tuple[bool, str]:
 
 
 def run_gui(port: int) -> None:
+    import ctypes
     import tkinter as tk
-    from tkinter import ttk
     from PIL import ImageTk
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
 
     try:
         import qrcode
     except ImportError:
         qrcode = None
 
+    BG_PAGE = "#F2F4F8"
+    BG_CARD = "#FFFFFF"
+    BORDER = "#E5E9F2"
+    TEXT_PRIMARY = "#0F172A"
+    TEXT_SECONDARY = "#475569"
+    TEXT_MUTED = "#64748B"
+    ACCENT = "#2563EB"
+    ACCENT_SOFT = "#EFF6FF"
+    EMERALD = "#059669"
+    EMERALD_SOFT = "#ECFDF5"
+    SLATE_SOFT = "#F1F5F9"
+    FONT = "Microsoft YaHei UI"
+
     events: queue.Queue = queue.Queue()
     server = ClipShotServer(port=port, on_event=lambda k, d: events.put((k, d)))
     server.start()
 
     root = tk.Tk()
-    root.title(f"ClipShot 电脑端 (端口 {port})")
-    root.geometry("560x540")
-    root.resizable(False, False)
+    root.title("ClipShot")
+    root.configure(bg=BG_PAGE)
+    root.geometry("820x560")
+    root.minsize(740, 500)
 
-    status_var = tk.StringVar(value=f"服务启动中... 端口 {port}")
-    clients_var = tk.StringVar(value="已连接平板: 0")
-    image_var = tk.StringVar(value="等待截图（如 Win+Shift+S）或复制图片...")
-    usb_var = tk.StringVar(value="USB 通道: 未建立")
-    auto_var = tk.BooleanVar(value=True)
+    def make_card(parent, padx=18, pady=16):
+        return tk.Frame(
+            parent,
+            bg=BG_CARD,
+            highlightbackground=BORDER,
+            highlightthickness=1,
+            bd=0,
+            padx=padx,
+            pady=pady,
+        )
 
-    main = ttk.Frame(root, padding=14)
-    main.pack(fill=tk.BOTH, expand=True)
+    def make_btn(parent, text, command, bg=ACCENT, fg="#FFFFFF", border=None):
+        btn = tk.Button(
+            parent,
+            text=text,
+            command=command,
+            bg=bg,
+            fg=fg,
+            activebackground=bg,
+            activeforeground=fg,
+            relief=tk.FLAT,
+            bd=0,
+            cursor="hand2",
+            font=(FONT, 9, "bold"),
+            padx=14,
+            pady=8,
+            highlightthickness=1 if border else 0,
+            highlightbackground=border if border else bg,
+        )
+        return btn
 
-    ttk.Label(main, text="ClipShot — 电脑截图秒传华为平板", font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w")
-    ttk.Label(main, textvariable=status_var).pack(anchor="w", pady=(6, 2))
-    ttk.Label(main, textvariable=clients_var).pack(anchor="w", pady=(0, 6))
+    outer = tk.Frame(root, bg=BG_PAGE, padx=22, pady=18)
+    outer.pack(fill=tk.BOTH, expand=True)
 
-    addr_frame = ttk.LabelFrame(main, text="平板连接地址", padding=8)
-    addr_frame.pack(fill=tk.X, pady=4)
+    # Header
+    header = tk.Frame(outer, bg=BG_PAGE)
+    header.pack(fill=tk.X, pady=(0, 14))
+
+    title_box = tk.Frame(header, bg=BG_PAGE)
+    title_box.pack(side=tk.LEFT)
+    tk.Label(title_box, text="ClipShot", bg=BG_PAGE, fg=TEXT_PRIMARY, font=(FONT, 17, "bold")).pack(anchor="w")
+    tk.Label(
+        title_box,
+        text="电脑截图秒传平板剪贴板 · 支持局域网自动发现",
+        bg=BG_PAGE,
+        fg=TEXT_MUTED,
+        font=(FONT, 9),
+    ).pack(anchor="w")
+
+    pill_label = tk.Label(
+        header,
+        text="● 等待平板连接",
+        bg=SLATE_SOFT,
+        fg=TEXT_SECONDARY,
+        font=(FONT, 9, "bold"),
+        padx=14,
+        pady=6,
+    )
+    pill_label.pack(side=tk.RIGHT, anchor="center")
+
+    # Body 2 columns
+    body = tk.Frame(outer, bg=BG_PAGE)
+    body.pack(fill=tk.BOTH, expand=True)
+    body.columnconfigure(0, weight=5, uniform="col")
+    body.columnconfigure(1, weight=6, uniform="col")
+    body.rowconfigure(0, weight=1)
+
+    left = tk.Frame(body, bg=BG_PAGE)
+    left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+
+    right = tk.Frame(body, bg=BG_PAGE)
+    right.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+
+    # Left Card 1: Connection
+    addr_card = make_card(left)
+    addr_card.pack(fill=tk.X, pady=(0, 14))
+    tk.Label(addr_card, text="平板连接地址", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT, 11, "bold")).pack(anchor="w", pady=(0, 8))
+
     ips = get_local_ips()
-    ttk.Label(addr_frame, text=f"USB 数据线 (adb reverse):  127.0.0.1:{port}").pack(anchor="w")
-    for lbl, ip in ips:
-        ttk.Label(addr_frame, text=f"{lbl}:  {ip}:{port}").pack(anchor="w")
+    rows = [("USB 直连", f"127.0.0.1:{port}")] + [(lbl, f"{ip}:{port}") for lbl, ip in ips]
 
-    btn_frame = ttk.Frame(main)
-    btn_frame.pack(fill=tk.X, pady=8)
+    def copy_text(val: str) -> None:
+        root.clipboard_clear()
+        root.clipboard_append(val)
+        status_label.configure(text=f"已复制地址: {val}")
 
-    def on_toggle_auto() -> None:
-        server.auto_watch = auto_var.get()
+    for idx, (lbl, addr) in enumerate(rows):
+        row = tk.Frame(addr_card, bg=BG_CARD)
+        row.pack(fill=tk.X, pady=3)
+        tk.Label(row, text=lbl, bg=BG_CARD, fg=TEXT_MUTED, font=(FONT, 9), width=10, anchor="w").pack(side=tk.LEFT)
+        tk.Label(
+            row,
+            text=addr,
+            bg=SLATE_SOFT,
+            fg=TEXT_PRIMARY,
+            font=("Consolas", 10),
+            padx=10,
+            pady=4,
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 6))
+        make_btn(row, "复制", lambda a=addr: copy_text(a), bg=ACCENT_SOFT, fg=ACCENT).pack(side=tk.RIGHT)
 
-    ttk.Checkbutton(btn_frame, text="自动监听剪贴板图片", variable=auto_var, command=on_toggle_auto).pack(side=tk.LEFT)
+    ctrl_card = make_card(left)
+    ctrl_card.pack(fill=tk.X, pady=(0, 14))
+    tk.Label(ctrl_card, text="快捷控制", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT, 11, "bold")).pack(anchor="w", pady=(0, 8))
+
+    auto_var = tk.BooleanVar(value=True)
+    tk.Checkbutton(
+        ctrl_card,
+        text="自动监听 Windows 剪贴板图片",
+        variable=auto_var,
+        command=lambda: setattr(server, "auto_watch", auto_var.get()),
+        bg=BG_CARD,
+        fg=TEXT_PRIMARY,
+        activebackground=BG_CARD,
+        selectcolor=BG_CARD,
+        font=(FONT, 9),
+    ).pack(anchor="w", pady=(0, 8))
+
+    btn_bar = tk.Frame(ctrl_card, bg=BG_CARD)
+    btn_bar.pack(fill=tk.X)
 
     def on_manual_push() -> None:
-        ok, msg = server.force_push_clipboard()
-        status_var.set(msg)
+        _, msg = server.force_push_clipboard()
+        status_label.configure(text=msg)
 
     def on_usb_reverse() -> None:
-        ok, msg = setup_adb_reverse(port)
-        usb_var.set(msg)
-        status_var.set(msg)
+        _, msg = setup_adb_reverse(port)
+        status_label.configure(text=msg)
 
-    ttk.Button(btn_frame, text="推送当前图片", command=on_manual_push).pack(side=tk.RIGHT, padx=(6, 0))
-    ttk.Button(btn_frame, text="连接 USB 通道", command=on_usb_reverse).pack(side=tk.RIGHT)
+    make_btn(btn_bar, "立即推送当前图片", on_manual_push, bg=ACCENT, fg="#FFFFFF").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+    make_btn(btn_bar, "建立 USB 通道", on_usb_reverse, bg=EMERALD_SOFT, fg=EMERALD).pack(side=tk.RIGHT)
 
-    ttk.Label(main, textvariable=usb_var, foreground="#555").pack(anchor="w", pady=(0, 6))
+    status_label = tk.Label(ctrl_card, text="服务启动中...", bg=BG_CARD, fg=TEXT_MUTED, font=(FONT, 8), anchor="w", wraplength=300)
+    status_label.pack(fill=tk.X, pady=(8, 0))
 
-    content_frame = ttk.Frame(main)
-    content_frame.pack(fill=tk.BOTH, expand=True)
+    # Left Card 3: QR
+    qr_card = make_card(left, padx=16, pady=12)
+    qr_card.pack(fill=tk.BOTH, expand=True)
+    qr_row = tk.Frame(qr_card, bg=BG_CARD)
+    qr_row.pack(fill=tk.BOTH, expand=True)
 
-    preview_frame = ttk.LabelFrame(content_frame, text="最新截图预览", padding=8)
-    preview_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
-    ttk.Label(preview_frame, textvariable=image_var, wraplength=290).pack(anchor="w")
-    preview_label = ttk.Label(preview_frame)
-    preview_label.pack(expand=True, pady=6)
-
-    qr_frame = ttk.LabelFrame(content_frame, text="扫码打开预览页", padding=8)
-    qr_frame.pack(side=tk.RIGHT, fill=tk.Y)
-    qr_label = ttk.Label(qr_frame)
-    qr_label.pack()
+    qr_img_label = tk.Label(qr_row, bg=BG_CARD)
+    qr_img_label.pack(side=tk.LEFT, padx=(0, 14))
+    qr_info = tk.Frame(qr_row, bg=BG_CARD)
+    qr_info.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    tk.Label(qr_info, text="手机 / 平板预览", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT, 10, "bold")).pack(anchor="w", pady=(8, 4))
     primary_ip = ips[0][1] if ips else "127.0.0.1"
     qr_url = f"http://{primary_ip}:{port}/"
-    ttk.Label(qr_frame, text=f"{primary_ip}:{port}", font=("Consolas", 9)).pack(pady=(4, 0))
+    tk.Label(qr_info, text="扫码打开网页版预览页，\n或在平板 App 点「自动发现」。", bg=BG_CARD, fg=TEXT_MUTED, font=(FONT, 8), justify="left").pack(anchor="w")
+    tk.Label(qr_info, text=qr_url, bg=BG_CARD, fg=ACCENT, font=("Consolas", 8)).pack(anchor="w", pady=(6, 0))
 
     if qrcode is not None:
-        qr_img = qrcode.make(qr_url).resize((160, 160), Image.Resampling.NEAREST)
+        qr_img = qrcode.make(qr_url).resize((106, 106), Image.Resampling.NEAREST)
         qr_photo = ImageTk.PhotoImage(qr_img)
-        qr_label.configure(image=qr_photo)
-        qr_label.image = qr_photo  # type: ignore[attr-defined]
+        qr_img_label.configure(image=qr_photo)
+        qr_img_label.image = qr_photo  # type: ignore[attr-defined]
+
+    # Right Card: Large Screenshot Preview
+    prev_card = make_card(right)
+    prev_card.pack(fill=tk.BOTH, expand=True)
+
+    prev_head = tk.Frame(prev_card, bg=BG_CARD)
+    prev_head.pack(fill=tk.X, pady=(0, 10))
+    tk.Label(prev_head, text="最新截图预览", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT, 11, "bold")).pack(side=tk.LEFT)
+    meta_label = tk.Label(prev_head, text="等待截图", bg=SLATE_SOFT, fg=TEXT_SECONDARY, font=("Consolas", 8), padx=8, pady=3)
+    meta_label.pack(side=tk.RIGHT)
+
+    preview_box = tk.Frame(prev_card, bg=SLATE_SOFT, highlightbackground=BORDER, highlightthickness=1)
+    preview_box.pack(fill=tk.BOTH, expand=True)
+    preview_label = tk.Label(
+        preview_box,
+        text="按 Win + Shift + S 截图\n图片将自动显示在这里并同步到平板",
+        bg=SLATE_SOFT,
+        fg=TEXT_MUTED,
+        font=(FONT, 9),
+        justify="center",
+    )
+    preview_label.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
     def poll_events() -> None:
         try:
             while True:
                 kind, data = events.get_nowait()
                 if kind == "started":
-                    status_var.set(f"运行中（监听 0.0.0.0:{data}），截图后将自动推送")
+                    status_label.configure(text=f"运行中 · 端口 {data} · UDP 自动发现 {DISCOVERY_PORT}")
                 elif kind == "error":
-                    status_var.set(f"服务异常: {data}")
+                    status_label.configure(text=f"服务异常: {data}")
                 elif kind == "clients":
-                    clients_var.set(f"已连接平板: {data}")
+                    if data > 0:
+                        pill_label.configure(text=f"● 已连接 {data} 台平板", bg=EMERALD_SOFT, fg=EMERALD)
+                    else:
+                        pill_label.configure(text="● 等待平板连接", bg=SLATE_SOFT, fg=TEXT_SECONDARY)
                 elif kind == "image" and isinstance(data, ImageMeta):
-                    image_var.set(
-                        f"#{data.id} | {data.width}x{data.height} | {data.size // 1024} KB | {data.timestamp}"
-                    )
+                    meta_label.configure(text=f"{data.width}×{data.height} · {data.size // 1024}KB")
                     _, png_bytes = server.store.get_latest()
                     if png_bytes:
                         im = Image.open(io.BytesIO(png_bytes))
-                        im.thumbnail((290, 210))
+                        im.thumbnail((390, 390), Image.Resampling.LANCZOS)
                         photo = ImageTk.PhotoImage(im)
-                        preview_label.configure(image=photo)
+                        preview_label.configure(image=photo, text="")
                         preview_label.image = photo  # type: ignore[attr-defined]
         except queue.Empty:
             pass
@@ -588,7 +760,7 @@ def run_headless(port: int) -> None:
     def log_event(kind: str, data) -> None:
         if kind == "started":
             ips = ", ".join(f"{lbl}={ip}:{data}" for lbl, ip in get_local_ips())
-            print(f"[ClipShot] 服务已启动: USB=127.0.0.1:{data}, {ips}", flush=True)
+            print(f"[ClipShot] 服务已启动: USB=127.0.0.1:{data}, {ips} (UDP 发现端口 {DISCOVERY_PORT})", flush=True)
         elif kind == "clients":
             print(f"[ClipShot] 当前连接平板数: {data}", flush=True)
         elif kind == "image":
