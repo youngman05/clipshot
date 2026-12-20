@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothDevice;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -102,8 +103,9 @@ public class MainActivity extends Activity {
         buildUi();
         requestNeededPermissions();
 
-        // Auto-start Bluetooth connection service if permission is already granted
-        if (hasBtPermission() && !Prefs.isServiceRunning(this)) {
+        // Always ensure live Bluetooth service starts cleanly on launch (ignores stale v1 prefs)
+        if (hasBtPermission() && !ClipSyncService.isAlive) {
+            Prefs.setConnStatus(this, Prefs.STATE_CONNECTING, "正在启动蓝牙自动连接...");
             startBtService();
         }
 
@@ -144,7 +146,7 @@ public class MainActivity extends Activity {
         if (requestCode != REQ_PERMISSIONS) return;
         refreshPermissionsUi();
         refreshPairedDevices();
-        if (hasBtPermission() && !Prefs.isServiceRunning(this)) {
+        if (hasBtPermission() && !ClipSyncService.isAlive) {
             startBtService();
         }
     }
@@ -417,23 +419,74 @@ public class MainActivity extends Activity {
             boolean aSaved = savedAddr.equalsIgnoreCase(a.getAddress());
             boolean bSaved = savedAddr.equalsIgnoreCase(b.getAddress());
             if (aSaved != bSaved) return aSaved ? -1 : 1;
+            boolean aPc = isComputer(a);
+            boolean bPc = isComputer(b);
+            if (aPc != bPc) return aPc ? -1 : 1;
             String an = a.getName() == null ? "" : a.getName();
             String bn = b.getName() == null ? "" : b.getName();
             return an.compareToIgnoreCase(bn);
         });
 
-        int limit = Math.min(devices.size(), 5);
+        int limit = Math.min(devices.size(), 4);
+        boolean hasPc = false;
+        for (BluetoothDevice d : devices) {
+            if (isComputer(d)) { hasPc = true; break; }
+        }
+        if (!hasPc) {
+            pairedListContainer.addView(
+                    makeEmptyDeviceHint("已配对列表中暂未检测到电脑，请先点「系统蓝牙设置」配对这台 Windows 电脑"),
+                    lpMatchWrap(0, 0, 0, 8));
+        }
         for (int idx = 0; idx < limit; idx++) {
             BluetoothDevice d = devices.get(idx);
             String addr = d.getAddress();
             String name = (d.getName() != null && !d.getName().isEmpty()) ? d.getName() : addr;
             boolean selected = savedAddr.equalsIgnoreCase(addr);
-            pairedListContainer.addView(makeDeviceRow(name, addr, selected),
+            pairedListContainer.addView(makeDeviceRow(name, addr, selected, isComputer(d)),
                     lpMatchWrap(0, 0, 0, idx == limit - 1 ? 0 : 8));
+        }
+        if (devices.size() > limit) {
+            TextView moreBtn = new TextView(this);
+            moreBtn.setText("查看全部 " + devices.size() + " 台已配对设备");
+            moreBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            moreBtn.setTextColor(ACCENT);
+            moreBtn.setGravity(Gravity.CENTER);
+            moreBtn.setPadding(dp(8), dp(6), dp(8), dp(2));
+            moreBtn.setOnClickListener(v -> showAllDevicesDialog(devices, savedAddr));
+            pairedListContainer.addView(moreBtn, lpMatchWrap(0, 4, 0, 0));
         }
     }
 
-    private View makeDeviceRow(String name, String addr, boolean selected) {
+    @SuppressWarnings("MissingPermission")
+    private boolean isComputer(BluetoothDevice d) {
+        BluetoothClass cls = d.getBluetoothClass();
+        return cls != null && cls.getMajorDeviceClass() == BluetoothClass.Device.Major.COMPUTER;
+    }
+
+    @SuppressWarnings("MissingPermission")
+    private void showAllDevicesDialog(List<BluetoothDevice> devices, String savedAddr) {
+        String[] labels = new String[devices.size()];
+        for (int i = 0; i < devices.size(); i++) {
+            BluetoothDevice d = devices.get(i);
+            String n = (d.getName() != null && !d.getName().isEmpty()) ? d.getName() : d.getAddress();
+            String tag = isComputer(d) ? " [电脑]" : "";
+            String sel = savedAddr.equalsIgnoreCase(d.getAddress()) ? " ✓" : "";
+            labels[i] = n + tag + sel + "\n" + d.getAddress();
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择已配对设备")
+                .setItems(labels, (dlg, which) -> {
+                    BluetoothDevice d = devices.get(which);
+                    String n = (d.getName() != null && !d.getName().isEmpty()) ? d.getName() : d.getAddress();
+                    Prefs.setBtDevice(this, d.getAddress(), n);
+                    refreshPairedDevices();
+                    startBtService();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private View makeDeviceRow(String name, String addr, boolean selected, boolean isPc) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -448,7 +501,7 @@ public class MainActivity extends Activity {
         texts.setOrientation(LinearLayout.VERTICAL);
 
         TextView nameTv = new TextView(this);
-        nameTv.setText(name);
+        nameTv.setText(isPc ? (name + "  · 电脑") : name);
         nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         nameTv.setTypeface(Typeface.DEFAULT_BOLD);
         nameTv.setTextColor(selected ? ACCENT : TEXT_PRIMARY);

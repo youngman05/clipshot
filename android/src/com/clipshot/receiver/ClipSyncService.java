@@ -7,6 +7,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothDevice;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -45,6 +46,7 @@ public class ClipSyncService extends Service {
 
     private static final String CHANNEL_ID = "clipshot_bt_channel";
     private static final int NOTIF_ID = 1001;
+    public static volatile boolean isAlive = false;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile boolean running = false;
@@ -83,6 +85,7 @@ public class ClipSyncService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        isAlive = true;
         createChannel();
         windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         registerBtReceiver();
@@ -186,8 +189,19 @@ public class ClipSyncService extends Service {
                 }
             }
         }
-        // Auto-probe all paired devices if none bound yet
-        list.addAll(bonded);
+        // Auto-probe computers first, then remaining paired devices
+        List<BluetoothDevice> others = new ArrayList<>();
+        for (BluetoothDevice d : bonded) {
+            BluetoothClass cls = d.getBluetoothClass();
+            if (cls != null && cls.getMajorDeviceClass() == BluetoothClass.Device.Major.COMPUTER) {
+                list.add(d);
+            } else {
+                others.add(d);
+            }
+        }
+        if (list.isEmpty()) {
+            list.addAll(others);
+        }
         return list;
     }
 
@@ -540,6 +554,7 @@ public class ClipSyncService extends Service {
 
     @Override
     public void onDestroy() {
+        isAlive = false;
         if (btReceiverRegistered) {
             try {
                 unregisterReceiver(btStateReceiver);
