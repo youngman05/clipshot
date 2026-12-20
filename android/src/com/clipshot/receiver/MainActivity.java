@@ -776,9 +776,10 @@ public class MainActivity extends Activity {
         sw.setThumbDrawable(thumb);
         sw.setSwitchMinWidth(dp(46));
         sw.setShowText(false);
-        boolean wasChecked = sw.isChecked();
-        sw.setChecked(!wasChecked);
-        sw.setChecked(wasChecked);
+        sw.refreshDrawableState();
+        track.setState(sw.isChecked()
+                ? new int[]{android.R.attr.state_checked}
+                : new int[]{});
         sw.jumpDrawablesToCurrentState();
         row.addView(sw, lpWrap(0, 0, 0, 0));
 
