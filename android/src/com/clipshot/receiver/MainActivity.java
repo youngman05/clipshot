@@ -31,7 +31,6 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -70,9 +69,9 @@ public class MainActivity extends Activity {
     private LinearLayout metaChipsRow;
     private ImageView previewImage;
     private LinearLayout emptyPlaceholder;
-    private Switch vibrateSwitch;
-    private Switch gallerySwitch;
-    private Switch floatingSwitch;
+    private ToggleView vibrateSwitch;
+    private ToggleView gallerySwitch;
+    private ToggleView floatingSwitch;
     private TextView batteryBadge;
     private TextView overlayBadge;
     private Button mainToggleBtn;
@@ -110,7 +109,7 @@ public class MainActivity extends Activity {
         } else {
             registerReceiver(updateReceiver, filter);
         }
-        floatingSwitch.setChecked(Prefs.isFloatingEnabled(this) && Settings.canDrawOverlays(this));
+        floatingSwitch.setChecked(Prefs.isFloatingEnabled(this) && Settings.canDrawOverlays(this), false);
         refreshStatusUi();
         refreshPermissionsUi();
         refreshPreview();
@@ -369,29 +368,29 @@ public class MainActivity extends Activity {
         LinearLayout card = makeCard();
         card.addView(makeSectionTitle("偏好与权限"));
 
-        vibrateSwitch = new Switch(this);
-        vibrateSwitch.setChecked(Prefs.isVibrate(this));
-        vibrateSwitch.setOnCheckedChangeListener((b, c) -> Prefs.setVibrate(this, c));
+        vibrateSwitch = new ToggleView(this);
+        vibrateSwitch.setChecked(Prefs.isVibrate(this), false);
+        vibrateSwitch.setOnCheckedChangeListener(c -> Prefs.setVibrate(this, c));
         card.addView(makeSwitchRow("震动提醒", "新截图写入剪贴板时轻震反馈", vibrateSwitch),
                 lpMatchWrap(0, 10, 0, 0));
 
         card.addView(makeDivider());
 
-        gallerySwitch = new Switch(this);
-        gallerySwitch.setChecked(Prefs.isGalleryUri(this));
-        gallerySwitch.setOnCheckedChangeListener((b, c) -> Prefs.setGalleryUri(this, c));
+        gallerySwitch = new ToggleView(this);
+        gallerySwitch.setChecked(Prefs.isGalleryUri(this), false);
+        gallerySwitch.setOnCheckedChangeListener(c -> Prefs.setGalleryUri(this, c));
         card.addView(makeSwitchRow("相册兼容 URI 模式", "单图覆盖写入，兼容不支持私有 URI 的应用", gallerySwitch),
                 lpMatchWrap(0, 0, 0, 0));
 
         card.addView(makeDivider());
 
-        floatingSwitch = new Switch(this);
-        floatingSwitch.setChecked(Prefs.isFloatingEnabled(this));
-        floatingSwitch.setOnCheckedChangeListener((b, checked) -> {
+        floatingSwitch = new ToggleView(this);
+        floatingSwitch.setChecked(Prefs.isFloatingEnabled(this), false);
+        floatingSwitch.setOnCheckedChangeListener(checked -> {
             if (checked && !Settings.canDrawOverlays(this)) {
                 Toast.makeText(this, "请先授予悬浮窗权限", Toast.LENGTH_SHORT).show();
                 openOverlaySettings();
-                floatingSwitch.setChecked(false);
+                floatingSwitch.setChecked(false, false);
                 return;
             }
             Prefs.setFloatingEnabled(this, checked);
@@ -723,7 +722,7 @@ public class MainActivity extends Activity {
         return box;
     }
 
-    private View makeSwitchRow(String title, String subtitle, Switch sw) {
+    private View makeSwitchRow(String title, String subtitle, ToggleView sw) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -750,41 +749,71 @@ public class MainActivity extends Activity {
         tLp.setMargins(0, 0, dp(12), 0);
         row.addView(texts, tLp);
 
-        // Crisp high-contrast custom Switch track & thumb (no washed-out system alpha)
-        android.graphics.drawable.StateListDrawable track = new android.graphics.drawable.StateListDrawable();
-        GradientDrawable trackOn = new GradientDrawable();
-        trackOn.setShape(GradientDrawable.RECTANGLE);
-        trackOn.setCornerRadius(dp(999));
-        trackOn.setColor(ACCENT);
-        trackOn.setSize(dp(46), dp(26));
-        track.addState(new int[]{android.R.attr.state_checked}, trackOn);
-
-        GradientDrawable trackOff = new GradientDrawable();
-        trackOff.setShape(GradientDrawable.RECTANGLE);
-        trackOff.setCornerRadius(dp(999));
-        trackOff.setColor(Color.parseColor("#CBD5E1"));
-        trackOff.setSize(dp(46), dp(26));
-        track.addState(new int[]{}, trackOff);
-
-        GradientDrawable thumb = new GradientDrawable();
-        thumb.setShape(GradientDrawable.OVAL);
-        thumb.setColor(Color.WHITE);
-        thumb.setSize(dp(22), dp(22));
-        thumb.setStroke(dp(2), Color.TRANSPARENT);
-
-        sw.setTrackDrawable(track);
-        sw.setThumbDrawable(thumb);
-        sw.setSwitchMinWidth(dp(46));
-        sw.setShowText(false);
-        sw.refreshDrawableState();
-        track.setState(sw.isChecked()
-                ? new int[]{android.R.attr.state_checked}
-                : new int[]{});
-        sw.jumpDrawablesToCurrentState();
         row.addView(sw, lpWrap(0, 0, 0, 0));
-
-        row.setOnClickListener(v -> sw.setChecked(!sw.isChecked()));
+        row.setOnClickListener(v -> sw.toggle());
         return row;
+    }
+
+    private interface OnToggleListener {
+        void onChanged(boolean checked);
+    }
+
+    /** Crisp custom pill toggle immune to HarmonyOS/OEM Switch track alpha quirks. */
+    private final class ToggleView extends FrameLayout {
+        private final View thumb;
+        private final GradientDrawable trackBg;
+        private boolean checked = false;
+        private OnToggleListener listener;
+
+        ToggleView(Context ctx) {
+            super(ctx);
+            int w = dp(48);
+            int h = dp(28);
+            int thumbSize = dp(22);
+            setLayoutParams(new LinearLayout.LayoutParams(w, h));
+            setMinimumWidth(w);
+            setMinimumHeight(h);
+
+            trackBg = new GradientDrawable();
+            trackBg.setShape(GradientDrawable.RECTANGLE);
+            trackBg.setCornerRadius(dp(999));
+            trackBg.setColor(Color.parseColor("#CBD5E1"));
+            setBackground(trackBg);
+
+            thumb = new View(ctx);
+            GradientDrawable thumbBg = new GradientDrawable();
+            thumbBg.setShape(GradientDrawable.OVAL);
+            thumbBg.setColor(Color.WHITE);
+            thumb.setBackground(thumbBg);
+            thumb.setElevation(dp(2));
+
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(thumbSize, thumbSize);
+            lp.gravity = Gravity.CENTER_VERTICAL | Gravity.START;
+            lp.leftMargin = dp(3);
+            addView(thumb, lp);
+
+            setOnClickListener(v -> toggle());
+        }
+
+        void setOnCheckedChangeListener(OnToggleListener l) {
+            this.listener = l;
+        }
+
+        void toggle() {
+            setChecked(!checked, true);
+        }
+
+        void setChecked(boolean value, boolean notify) {
+            checked = value;
+            trackBg.setColor(value ? ACCENT : Color.parseColor("#CBD5E1"));
+            float targetX = value ? dp(20) : 0f;
+            if (notify) {
+                thumb.animate().translationX(targetX).setDuration(140).start();
+                if (listener != null) listener.onChanged(checked);
+            } else {
+                thumb.setTranslationX(targetX);
+            }
+        }
     }
 
     private View makeDivider() {
