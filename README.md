@@ -55,7 +55,15 @@ python -m pip install pillow
 python pc/clipshot_server.py
 ```
 
-也可以直接双击根目录的 `start_clipshot.bat`，或使用无界面后台模式：
+也可以直接双击根目录的 `start_clipshot.bat`，或创建无控制台黑框的桌面快捷方式：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File pc\install-desktop-shortcut.ps1
+# 如需同时加入开机自启，附加 -AutoStart 参数
+powershell -ExecutionPolicy Bypass -File pc\install-desktop-shortcut.ps1 -AutoStart
+```
+
+或使用无界面后台模式：
 
 ```powershell
 python pc/clipshot_server.py --headless
@@ -93,7 +101,9 @@ python -c "import sys; sys.path.insert(0, 'pc'); import bluetooth_server as bs; 
 clipshot/
 ├── pc/
 │   ├── bluetooth_server.py     # Windows AF_BTH RFCOMM 二进制帧服务端
-│   └── clipshot_server.py      # 剪贴板监听 + 蓝牙广播 + Tkinter 桌面 GUI
+│   ├── clipshot_server.py      # 剪贴板监听 + 蓝牙广播 + Tkinter 桌面 GUI
+│   ├── clipshot.ico            # 桌面快捷方式图标
+│   └── install-desktop-shortcut.ps1 # 创建桌面快捷方式（可选开机自启）
 ├── android/
 │   ├── AndroidManifest.xml
 │   ├── build_apk.ps1           # 无 Gradle 一键编译签名脚本 (aapt2 + javac + d8)
